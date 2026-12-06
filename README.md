@@ -198,9 +198,13 @@ packaging/           desktop entry and icons
 |---|---|
 | ![Games screen](screenshots/games.png) | ![Search screen](screenshots/search.png) |
 
-| Details |
+| Details | Category browser |
+|---|---|
+| ![Game details](screenshots/details.png) | ![Category browser](screenshots/browse.png) |
+
+| Loading |
 |---|
-| ![Game details](screenshots/details.png) |
+| ![Loading screen](screenshots/loading.png) |
 
 ## Tests
 
