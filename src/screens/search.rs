@@ -13,6 +13,7 @@ const RESULT_H: f32 = 250.0;
 const RESULT_GAP: f32 = 14.0;
 const RESULT_X: f32 = 104.0;
 const RESULT_Y: f32 = 430.0;
+const RESULT_COLUMNS: usize = 5;
 
 impl App {
     pub fn show_search(
@@ -107,7 +108,7 @@ impl App {
         let grid = Rect::from_min_size(Pos2::new(RESULT_X, RESULT_Y), Vec2::new(1728.0, 470.0));
 
         let games = match &self.search.results {
-            Load::Ready(games) => games.iter().take(8).cloned().collect::<Vec<_>>(),
+            Load::Ready(games) => games.clone(),
             Load::Loading => {
                 self.draw_result_skeletons(canvas);
                 return;
@@ -167,33 +168,38 @@ impl App {
         }
 
         self.ensure_thumbnails_for(&games);
+        let cards: Vec<screens::GridCard> = games
+            .iter()
+            .map(|game| screens::GridCard {
+                game,
+                texture: self.thumbnail(game.universe_id).cloned(),
+                detail: None,
+            })
+            .collect();
+        let viewport = Rect::from_min_size(
+            Pos2::new(RESULT_X, RESULT_Y),
+            Vec2::new(
+                RESULT_COLUMNS as f32 * (RESULT_W + RESULT_GAP) - RESULT_GAP,
+                RESULT_H * 2.0 + RESULT_GAP,
+            ),
+        );
+        let activated = screens::game_grid(
+            canvas,
+            "search",
+            viewport,
+            RESULT_COLUMNS,
+            RESULT_W,
+            RESULT_GAP,
+            &cards,
+            &mut self.search.scroll,
+            &mut self.scroll_drag,
+        );
 
-        let mut activate = None;
-        for (index, game) in games.iter().enumerate() {
-            let column = index % 5;
-            let row = index / 5;
-            let rect = Rect::from_min_size(
-                Pos2::new(
-                    RESULT_X + column as f32 * (RESULT_W + RESULT_GAP),
-                    RESULT_Y + row as f32 * (RESULT_H + RESULT_GAP),
-                ),
-                Vec2::new(RESULT_W, RESULT_H),
-            );
-            let id = format!("search:result:{index}");
-            if screens::game_card(canvas, &id, rect, game, self.thumbnail(game.universe_id)) {
-                activate = Some((game.universe_id, game.root_place_id));
-            }
-        }
-
-        let total = match &self.search.results {
-            Load::Ready(games) => games.len(),
-            _ => games.len(),
-        };
         canvas.text(
             Pos2::new(RESULT_X, 966.0),
             egui::Align2::LEFT_CENTER,
-            if total > games.len() {
-                format!("Showing {} of {} results", games.len(), total)
+            if games.len() == 1 {
+                "1 result".to_owned()
             } else {
                 format!("{} results", games.len())
             },
@@ -202,8 +208,8 @@ impl App {
             false,
         );
 
-        if let Some((universe_id, root_place_id)) = activate {
-            self.open_details(universe_id, root_place_id, Screen::Search);
+        if let Some(game) = activated.and_then(|index| games.get(index)) {
+            self.open_details(game.universe_id, game.root_place_id, Screen::Search);
         }
     }
 

@@ -90,8 +90,10 @@ impl App {
                 .align(egui::Align2::LEFT_CENTER)
                 .min_size(canvas.screen_rect(filter_rect).size()),
         );
-        if filter_response.clicked() {
+        if filter_response.clicked() || filter_response.gained_focus() {
             canvas.focus.set("chat:filter");
+            // Otherwise the compose box pulls focus back on the next frame.
+            self.chat.editing = false;
         }
         canvas.rect_stroke(
             filter_rect,
@@ -193,9 +195,9 @@ impl App {
         if self.chat.selected.is_none()
             && self.chat.start_with.is_none()
             && !self.chat.show_friends
-            && let Some(first) = conversations
-                .iter()
-                .find(|conversation| !conversation.id.is_empty())
+            && let Some(first) = conversations.iter().find(|conversation| {
+                !conversation.id.is_empty() && !self.chat.closed_chats.contains(&conversation.id)
+            })
         {
             self.chat.selected = Some(first.id.clone());
         }
@@ -338,7 +340,7 @@ impl App {
                     .and_then(|texture| texture.as_ref())
                 {
                     Some(texture) => canvas.image_cover(texture, head, Color32::WHITE),
-                    None => canvas.rect_filled(head, 0, theme::PANEL_SOLID),
+                    None => screens::default_profile(canvas, head),
                 }
                 canvas.text(
                     Pos2::new(rect.min.x + 76.0, rect.min.y + 20.0),
@@ -595,13 +597,16 @@ impl App {
         } else {
             let mut ordered = messages.clone();
             ordered.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-            let start = ordered.len().saturating_sub(10);
-            let mut message_y = LIST_Y + 78.0;
-            for message in &ordered[start..] {
+            // Stack from the compose box upwards so the newest messages are
+            // always visible and older ones fall off the top.
+            let top = LIST_Y + 78.0;
+            let mut bottom = LIST_Y + LIST_H - 82.0;
+            let max_width = 620.0;
+            let mut laid_out = Vec::new();
+            for message in ordered.iter().rev() {
                 if message.content.trim().is_empty() {
                     continue;
                 }
-                let max_width = 620.0;
                 let galley = canvas.wrapped(
                     Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(max_width, 1000.0)),
                     &message.content,
@@ -609,13 +614,17 @@ impl App {
                     theme::TEXT_PRIMARY,
                     false,
                 );
-                let text_w = galley.size().x / canvas.scale;
-                let text_h = galley.size().y / canvas.scale;
-                let width = (text_w + 28.0).min(max_width + 28.0);
-                let height = text_h + 20.0;
-                if message_y + height > LIST_Y + LIST_H - 82.0 {
+                let height = galley.size().y / canvas.scale + 20.0;
+                if bottom - height < top {
                     break;
                 }
+                bottom -= height + 10.0;
+                laid_out.push((message, galley, bottom + 10.0));
+            }
+            for (message, galley, message_y) in laid_out.into_iter().rev() {
+                let text_w = galley.size().x / canvas.scale;
+                let width = (text_w + 28.0).min(max_width + 28.0);
+                let height = galley.size().y / canvas.scale + 20.0;
                 let mine = message.sender_user_id == user_id;
                 let x = if mine {
                     THREAD_X + THREAD_W - 24.0 - width
@@ -638,7 +647,6 @@ impl App {
                     theme::TEXT_PRIMARY,
                     bubble.shrink(8.0),
                 );
-                message_y += height + 10.0;
             }
         }
 
@@ -680,6 +688,10 @@ impl App {
         );
         if edit.clicked() {
             self.chat.editing = true;
+        } else if edit.lost_focus() {
+            // Clicked somewhere else: release the keyboard instead of
+            // grabbing focus back every frame.
+            self.chat.editing = false;
         }
         if self.chat.editing && !edit.has_focus() {
             edit.request_focus();
@@ -718,6 +730,9 @@ impl App {
     }
 
     pub fn send_chat_message(&mut self) {
+        if self.chat.sending {
+            return;
+        }
         let Some(conversation_id) = self.chat.selected.clone() else {
             return;
         };
@@ -734,6 +749,7 @@ impl App {
             return;
         };
         self.chat.status = Some(("Sending...".to_owned(), false));
+        self.chat.sending = true;
         self.api
             .send_chat_message(token, conversation_id, text, self.api_tx.clone());
     }

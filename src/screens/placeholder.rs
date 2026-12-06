@@ -2,11 +2,19 @@ use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 
 use crate::app::{App, AvatarCategory, SkinPart};
 use crate::canvas::Canvas;
-use crate::models::{AvatarBundle, BodyColors, Friend, Load, Presence};
+use crate::focus::Dir;
+use crate::models::{AvatarBundle, BodyColors, Friend, InventoryItem, Load, Presence};
+use crate::screens::sidebar::Person;
 use crate::screens::{self, ButtonKind, NavTab, Screen};
 use crate::theme;
 use crate::util;
 use secrecy::ExposeSecret;
+
+const BUILD_TYPE_ID: &str = "avatar:build:type";
+const BUILD_SIZE_ID: &str = "avatar:build:size";
+const BUILD_HEAD_ID: &str = "avatar:build:head";
+const SKIN_SV_ID: &str = "avatar:skin:sv";
+const SKIN_HUE_ID: &str = "avatar:skin:hue";
 
 const SKIN_TONES: &[(u64, &str, u32)] = &[
     (361, "Dirt brown", 0x564236),
@@ -173,7 +181,7 @@ impl App {
         } else if let Some(texture) = &headshot_texture {
             canvas.image_cover(texture, body, Color32::WHITE);
         } else {
-            draw_avatar_box(canvas, body);
+            screens::default_profile(canvas, body);
         }
         canvas.text_with_shadow(
             Pos2::new(96.0, 972.0),
@@ -249,80 +257,39 @@ impl App {
                 for url in bundle.urls.values() {
                     self.images.ensure(url);
                 }
-                for (index, item) in bundle.items.iter().take(15).enumerate() {
-                    let column = index % 5;
-                    let row = index / 5;
-                    let tile = Rect::from_min_size(
-                        Pos2::new(765.0 + column as f32 * 182.0, grid_top + row as f32 * 182.0),
-                        Vec2::new(150.0, 150.0),
-                    );
-                    let texture = bundle
-                        .urls
-                        .get(&item.asset_id)
-                        .and_then(|url| self.images.get(url))
-                        .cloned();
-                    let worn = if item.asset_type == 61 {
-                        self.avatar_edit
-                            .emotes
-                            .iter()
-                            .any(|emote| emote.asset_id == item.asset_id)
-                    } else {
-                        self.avatar_edit.worn.iter().any(|asset| {
-                            asset.id == item.asset_id && asset.asset_type.id == item.asset_type
-                        })
-                    };
-                    let response = canvas.focusable(
-                        format!("avatar:item:{}", item.asset_id),
-                        tile,
-                        Sense::click(),
-                    );
-                    match &texture {
-                        Some(texture) => canvas.image_cover(texture, tile, Color32::WHITE),
-                        None => {
-                            canvas.rect_filled(tile, 0, Color32::from_rgb(37, 70, 82));
-                            canvas.text_centered(
-                                tile,
-                                util::initials(&item.name),
-                                28.0,
-                                theme::TEXT_MUTED,
-                                true,
-                            );
+                let grid = screens::TileGrid {
+                    id_prefix: "avatar:item",
+                    viewport: Rect::from_min_max(
+                        Pos2::new(765.0, grid_top),
+                        Pos2::new(1705.0, 930.0),
+                    ),
+                    columns: 5,
+                    tile: Vec2::splat(150.0),
+                    step: Vec2::splat(182.0),
+                };
+                let mut scroll = self.avatar_edit.scroll;
+                let mut activate = None;
+                screens::tile_grid(
+                    canvas,
+                    &grid,
+                    bundle.items.len(),
+                    &mut scroll,
+                    &mut self.scroll_drag,
+                    |canvas, index, rect, hit, id| {
+                        let item = &bundle.items[index];
+                        let texture = bundle
+                            .urls
+                            .get(&item.asset_id)
+                            .and_then(|url| self.images.get(url));
+                        let worn = is_worn(&self.avatar_edit, item);
+                        if item_tile(canvas, id, rect, hit, texture, item, worn, 15.0) {
+                            activate = Some(item.clone());
                         }
-                    }
-                    canvas.rect_stroke(
-                        tile,
-                        0,
-                        if worn {
-                            Stroke::new(3.0, theme::SUCCESS)
-                        } else {
-                            Stroke::new(1.0, Color32::from_white_alpha(22))
-                        },
-                    );
-                    if response.focused {
-                        canvas.focus_ring(tile, 0);
-                    }
-                    let item_label = if item.name.is_empty() {
-                        format!("Item {}", item.asset_id)
-                    } else {
-                        item.name.clone()
-                    };
-                    canvas.text(
-                        Pos2::new(tile.min.x, tile.max.y + 12.0),
-                        Align2::LEFT_TOP,
-                        util::truncate_to_width(&item_label, tile.width(), |text| {
-                            canvas.text_width(text, 15.0, false)
-                        }),
-                        15.0,
-                        if worn {
-                            theme::SUCCESS
-                        } else {
-                            theme::TEXT_SECONDARY
-                        },
-                        false,
-                    );
-                    if response.activated {
-                        self.toggle_avatar_asset(item);
-                    }
+                    },
+                );
+                self.avatar_edit.scroll = scroll;
+                if let Some(item) = activate {
+                    self.toggle_avatar_asset(&item);
                 }
                 if bundle.items.is_empty() {
                     canvas.text(
@@ -431,114 +398,30 @@ impl App {
             );
             return;
         }
-        let viewport = Rect::from_min_size(Pos2::new(765.0, 392.0), Vec2::new(940.0, 538.0));
-        let columns = 6;
-        let tile = 132.0;
-        let step = 154.0;
-        let row_step = 166.0;
-        let content_height = (items.len().div_ceil(columns)) as f32 * row_step;
-        let max_scroll = (content_height - viewport.height()).max(0.0);
-        let wheel = canvas.ui.input(|input| input.smooth_scroll_delta.y);
-        if wheel != 0.0
-            && canvas
-                .ui
-                .rect_contains_pointer(canvas.screen_rect(viewport))
-        {
-            self.avatar_edit.scroll = (self.avatar_edit.scroll - wheel).clamp(0.0, max_scroll);
-        }
-        self.avatar_edit.scroll = self.avatar_edit.scroll.clamp(0.0, max_scroll);
-
-        let clip = canvas.screen_rect(viewport);
-        let clipped = canvas.painter.with_clip_rect(clip);
-        let original = std::mem::replace(&mut canvas.painter, clipped);
+        let grid = screens::TileGrid {
+            id_prefix: "avatar:all",
+            viewport: Rect::from_min_size(Pos2::new(765.0, 392.0), Vec2::new(940.0, 538.0)),
+            columns: 6,
+            tile: Vec2::splat(132.0),
+            step: Vec2::new(154.0, 166.0),
+        };
+        let mut scroll = self.avatar_edit.scroll;
         let mut activate = None;
-        for (index, (item, texture)) in items.iter().enumerate() {
-            let column = index % columns;
-            let row = index / columns;
-            let y = viewport.min.y + row as f32 * row_step - self.avatar_edit.scroll;
-            if y + tile < viewport.min.y || y > viewport.max.y {
-                continue;
-            }
-            let rect = Rect::from_min_size(
-                Pos2::new(viewport.min.x + column as f32 * step, y),
-                Vec2::splat(tile),
-            );
-            let response = canvas.focusable(
-                format!("avatar:all:item:{}:{}", item.asset_type, item.asset_id),
-                rect,
-                Sense::click(),
-            );
-            let worn = if item.asset_type == 61 {
-                self.avatar_edit
-                    .emotes
-                    .iter()
-                    .any(|emote| emote.asset_id == item.asset_id)
-            } else {
-                self.avatar_edit.worn.iter().any(|asset| {
-                    asset.id == item.asset_id && asset.asset_type.id == item.asset_type
-                })
-            };
-            match texture {
-                Some(texture) => canvas.image_cover(texture, rect, Color32::WHITE),
-                None => {
-                    canvas.rect_filled(rect, 0, Color32::from_rgb(37, 70, 82));
-                    canvas.text_centered(
-                        rect,
-                        util::initials(&item.name),
-                        24.0,
-                        theme::TEXT_MUTED,
-                        true,
-                    );
-                }
-            }
-            canvas.rect_stroke(
-                rect,
-                0,
-                if worn {
-                    Stroke::new(3.0, theme::SUCCESS)
-                } else {
-                    Stroke::new(1.0, Color32::from_white_alpha(22))
-                },
-            );
-            if response.focused {
-                canvas.focus_ring(rect, 0);
-            }
-            let label = if item.name.is_empty() {
-                format!("Item {}", item.asset_id)
-            } else {
-                item.name.clone()
-            };
-            canvas.text(
-                Pos2::new(rect.min.x, rect.max.y + 7.0),
-                Align2::LEFT_TOP,
-                util::truncate_to_width(&label, rect.width(), |text| {
-                    canvas.text_width(text, 13.5, false)
-                }),
-                13.5,
-                if worn {
-                    theme::SUCCESS
-                } else {
-                    theme::TEXT_SECONDARY
-                },
-                false,
-            );
-            if response.activated {
-                activate = Some(item.clone());
-            }
-        }
-        canvas.painter = original;
-        screens::drag_scrollbar(
+        screens::tile_grid(
             canvas,
-            "avatar:all-scrollbar",
-            Rect::from_min_size(
-                Pos2::new(viewport.max.x + 12.0, viewport.min.y),
-                Vec2::new(5.0, viewport.height()),
-            ),
-            content_height,
-            viewport.height(),
-            &mut self.avatar_edit.scroll,
+            &grid,
+            items.len(),
+            &mut scroll,
             &mut self.scroll_drag,
+            |canvas, index, rect, hit, id| {
+                let (item, texture) = &items[index];
+                let worn = is_worn(&self.avatar_edit, item);
+                if item_tile(canvas, id, rect, hit, texture.as_ref(), item, worn, 13.5) {
+                    activate = Some(item.clone());
+                }
+            },
         );
+        self.avatar_edit.scroll = scroll;
         if let Some(item) = activate {
             self.toggle_avatar_asset(&item);
         }
@@ -642,6 +525,21 @@ impl App {
         {
             self.avatar_edit.scroll = (self.avatar_edit.scroll - wheel).clamp(0.0, max_scroll);
         }
+        if canvas.focus_visible
+            && let Some(focused) = canvas.focus.current.as_deref()
+            && let Some((_, _, base_y)) = cards
+                .iter()
+                .find(|(outfit, _, _)| focused == format!("avatar:outfit:{}", outfit.id))
+        {
+            let top = base_y - viewport.min.y;
+            let scroll = &mut self.avatar_edit.scroll;
+            if top < *scroll {
+                // Keep the group heading above the first row visible too.
+                *scroll = (top - 30.0).max(0.0);
+            } else if top + row_step > *scroll + viewport.height() {
+                *scroll = top + row_step - viewport.height();
+            }
+        }
         self.avatar_edit.scroll = self.avatar_edit.scroll.clamp(0.0, max_scroll);
         let clip = canvas.screen_rect(viewport);
         let clipped = canvas.painter.with_clip_rect(clip);
@@ -655,12 +553,15 @@ impl App {
         let mut equip = None;
         for (outfit, x, base_y) in &cards {
             let y = *base_y - self.avatar_edit.scroll;
-            if y + tile < viewport.min.y || y > viewport.max.y {
+            let rect = Rect::from_min_size(Pos2::new(*x, y), Vec2::splat(tile));
+            let id = format!("avatar:outfit:{}", outfit.id);
+            let hit = rect.intersect(viewport);
+            if hit.height() < 1.0 {
+                // Still reachable with the D-pad; the list scrolls to it.
+                canvas.register(id, rect, true);
                 continue;
             }
-            let rect = Rect::from_min_size(Pos2::new(*x, y), Vec2::splat(tile));
-            let response =
-                canvas.focusable(format!("avatar:outfit:{}", outfit.id), rect, Sense::click());
+            let response = canvas.focusable(id, hit, Sense::click());
             if let Some(url) = urls.get(&outfit.id)
                 && let Some(texture) = self.images.get(url)
             {
@@ -789,7 +690,7 @@ impl App {
             Stroke::new(2.0, theme::TEXT_PRIMARY),
         );
         if response.focused {
-            canvas.focus_ring(dropdown, 0);
+            canvas.focus_ring_around(dropdown);
         }
         if response.activated {
             self.avatar_edit.body_part_choice = self.avatar_edit.body_part;
@@ -810,68 +711,34 @@ impl App {
                 for url in bundle.urls.values() {
                     self.images.ensure(url);
                 }
+                let grid = screens::TileGrid {
+                    id_prefix: "avatar:body-part",
+                    viewport: Rect::from_min_max(Pos2::new(765.0, 460.0), Pos2::new(1705.0, 930.0)),
+                    columns: 5,
+                    tile: Vec2::splat(150.0),
+                    step: Vec2::splat(182.0),
+                };
+                let mut scroll = self.avatar_edit.scroll;
                 let mut activate = None;
-                for (index, item) in bundle.items.iter().take(10).enumerate() {
-                    let column = index % 5;
-                    let row = index / 5;
-                    let rect = Rect::from_min_size(
-                        Pos2::new(765.0 + column as f32 * 182.0, 460.0 + row as f32 * 182.0),
-                        Vec2::new(150.0, 150.0),
-                    );
-                    let response = canvas.focusable(
-                        format!("avatar:body-part:{}", item.asset_id),
-                        rect,
-                        Sense::click(),
-                    );
-                    if let Some(texture) = bundle
-                        .urls
-                        .get(&item.asset_id)
-                        .and_then(|url| self.images.get(url))
-                    {
-                        canvas.image_cover(texture, rect, Color32::WHITE);
-                    } else {
-                        canvas.rect_filled(rect, 0, Color32::from_rgb(37, 70, 82));
-                        canvas.text_centered(
-                            rect,
-                            util::initials(&item.name),
-                            24.0,
-                            theme::TEXT_MUTED,
-                            true,
-                        );
-                    }
-                    let worn = self.avatar_edit.worn.iter().any(|asset| {
-                        asset.id == item.asset_id && asset.asset_type.id == item.asset_type
-                    });
-                    canvas.rect_stroke(
-                        rect,
-                        0,
-                        if worn {
-                            Stroke::new(3.0, theme::SUCCESS)
-                        } else {
-                            Stroke::new(1.0, Color32::from_white_alpha(22))
-                        },
-                    );
-                    if response.focused {
-                        canvas.focus_ring(rect, 0);
-                    }
-                    canvas.text(
-                        Pos2::new(rect.min.x, rect.max.y + 10.0),
-                        Align2::LEFT_TOP,
-                        util::truncate_to_width(&item.name, rect.width(), |text| {
-                            canvas.text_width(text, 14.0, false)
-                        }),
-                        14.0,
-                        if worn {
-                            theme::SUCCESS
-                        } else {
-                            theme::TEXT_SECONDARY
-                        },
-                        false,
-                    );
-                    if response.activated {
-                        activate = Some(item.clone());
-                    }
-                }
+                screens::tile_grid(
+                    canvas,
+                    &grid,
+                    bundle.items.len(),
+                    &mut scroll,
+                    &mut self.scroll_drag,
+                    |canvas, index, rect, hit, id| {
+                        let item = &bundle.items[index];
+                        let texture = bundle
+                            .urls
+                            .get(&item.asset_id)
+                            .and_then(|url| self.images.get(url));
+                        let worn = is_worn(&self.avatar_edit, item);
+                        if item_tile(canvas, id, rect, hit, texture, item, worn, 14.0) {
+                            activate = Some(item.clone());
+                        }
+                    },
+                );
+                self.avatar_edit.scroll = scroll;
                 if bundle.items.is_empty() {
                     canvas.text(
                         Pos2::new(765.0, 460.0),
@@ -913,6 +780,15 @@ impl App {
     fn show_body_part_menu(&mut self, canvas: &mut Canvas) {
         let overlay = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
         canvas.rect_filled(overlay, 0, Color32::from_black_alpha(180));
+        // The popup is modal: the D-pad only reaches its own controls, and a
+        // full-screen catcher keeps clicks off the controls underneath.
+        canvas.registry.clear();
+        #[allow(deprecated)]
+        canvas.ui.interact(
+            canvas.screen_rect(overlay),
+            egui::Id::new("avatar:body-parts-modal"),
+            Sense::click(),
+        );
         let panel = Rect::from_center_size(Pos2::new(1260.0, 560.0), Vec2::new(500.0, 610.0));
         canvas.rect_filled(panel, 0, theme::PANEL_SOLID);
         canvas.rect_stroke(panel, 0, Stroke::new(1.0, Color32::from_white_alpha(35)));
@@ -992,53 +868,11 @@ impl App {
     }
 
     fn show_animation_bundles(&mut self, canvas: &mut Canvas) {
-        let none = Rect::from_min_size(Pos2::new(765.0, 460.0), Vec2::new(208.0, 208.0));
-        let response = canvas.focusable("avatar:animation-none", none, Sense::click());
-        canvas.rect_filled(
-            none,
-            0,
-            if response.focused {
-                Color32::from_white_alpha(20)
-            } else {
-                theme::panel(190)
-            },
-        );
-        canvas.rect_stroke(
-            none,
-            0,
-            if response.focused {
-                Stroke::new(3.0, theme::FOCUS)
-            } else {
-                Stroke::new(1.0, Color32::from_white_alpha(24))
-            },
-        );
-        canvas.text_centered(
-            none,
-            "None",
-            30.0,
-            if response.focused {
-                theme::FOCUS
-            } else {
-                theme::TEXT_SECONDARY
-            },
-            false,
-        );
-        canvas.text(
-            Pos2::new(none.min.x, none.max.y + 9.0),
-            Align2::LEFT_TOP,
-            "None",
-            15.0,
-            theme::TEXT_SECONDARY,
-            false,
-        );
-        if response.activated {
-            self.clear_animations();
-        }
-        self.show_bundle_grid_offset(
+        self.show_bundle_grid_with(
             canvas,
             "AvatarAnimations",
             "No animation packages found.",
-            1,
+            true,
         );
     }
 
@@ -1051,23 +885,28 @@ impl App {
     }
 
     fn show_bundle_grid(&mut self, canvas: &mut Canvas, bundle_type: &str, empty: &str) {
-        self.show_bundle_grid_offset(canvas, bundle_type, empty, 0);
+        self.show_bundle_grid_with(canvas, bundle_type, empty, false);
     }
 
-    fn show_bundle_grid_offset(
+    /// Package grid. `none_tile` adds a leading "None" tile that removes
+    /// every equipped animation.
+    fn show_bundle_grid_with(
         &mut self,
         canvas: &mut Canvas,
         bundle_type: &str,
         empty: &str,
-        offset_slots: usize,
+        none_tile: bool,
     ) {
-        let state = self.avatar_edit.bundles.clone();
-        let bundles = match state {
-            Load::Ready(bundle) => bundle
-                .bundles
-                .into_iter()
-                .filter(|bundle| bundle.bundle_type == bundle_type)
-                .collect::<Vec<AvatarBundle>>(),
+        let (bundles, urls) = match &self.avatar_edit.bundles {
+            Load::Ready(bundle) => (
+                bundle
+                    .bundles
+                    .iter()
+                    .filter(|bundle| bundle.bundle_type == bundle_type)
+                    .cloned()
+                    .collect::<Vec<AvatarBundle>>(),
+                bundle.urls.clone(),
+            ),
             Load::Loading | Load::Idle => {
                 canvas.text(
                     Pos2::new(765.0, 460.0),
@@ -1091,7 +930,7 @@ impl App {
                 return;
             }
         };
-        if bundles.is_empty() {
+        if bundles.is_empty() && !none_tile {
             canvas.text(
                 Pos2::new(765.0, 460.0),
                 Align2::LEFT_TOP,
@@ -1102,57 +941,98 @@ impl App {
             );
             return;
         }
-        let urls = match &self.avatar_edit.bundles {
-            Load::Ready(bundle) => bundle.urls.clone(),
-            _ => Default::default(),
+        for url in urls.values() {
+            self.images.ensure(url);
+        }
+        let leading = usize::from(none_tile);
+        let grid = screens::TileGrid {
+            id_prefix: "avatar:bundle",
+            viewport: Rect::from_min_max(Pos2::new(765.0, 460.0), Pos2::new(1705.0, 930.0)),
+            columns: 4,
+            tile: Vec2::splat(208.0),
+            step: Vec2::new(230.0, 236.0),
         };
+        let mut scroll = self.avatar_edit.scroll;
         let mut equip = None;
-        for (index, bundle) in bundles.iter().enumerate() {
-            let index = index + offset_slots;
-            let column = index % 4;
-            let row = index / 4;
-            let rect = Rect::from_min_size(
-                Pos2::new(765.0 + column as f32 * 230.0, 460.0 + row as f32 * 236.0),
-                Vec2::new(208.0, 208.0),
-            );
-            let response =
-                canvas.focusable(format!("avatar:bundle:{}", bundle.id), rect, Sense::click());
-            if let Some(url) = urls.get(&bundle.id)
-                && let Some(texture) = self.images.get(url)
-            {
-                canvas.image_cover(texture, rect, Color32::WHITE);
-            } else {
-                canvas.rect_filled(rect, 0, theme::panel(190));
-                canvas.text_centered(
+        let mut clear = false;
+        screens::tile_grid(
+            canvas,
+            &grid,
+            bundles.len() + leading,
+            &mut scroll,
+            &mut self.scroll_drag,
+            |canvas, index, rect, hit, id| {
+                let response = canvas.focusable(id, hit, Sense::click());
+                let bundle = index.checked_sub(leading).map(|index| &bundles[index]);
+                let texture = bundle
+                    .and_then(|bundle| urls.get(&bundle.id))
+                    .and_then(|url| self.images.get(url));
+                match (bundle, texture) {
+                    (Some(_), Some(texture)) => canvas.image_cover(texture, rect, Color32::WHITE),
+                    (Some(bundle), None) => {
+                        canvas.rect_filled(rect, 0, theme::panel(190));
+                        canvas.text_centered(
+                            rect,
+                            util::initials(&bundle.name),
+                            28.0,
+                            theme::TEXT_MUTED,
+                            true,
+                        );
+                    }
+                    (None, _) => {
+                        canvas.rect_filled(
+                            rect,
+                            0,
+                            if response.focused {
+                                Color32::from_white_alpha(20)
+                            } else {
+                                theme::panel(190)
+                            },
+                        );
+                        canvas.text_centered(
+                            rect,
+                            "None",
+                            30.0,
+                            if response.focused {
+                                theme::FOCUS
+                            } else {
+                                theme::TEXT_SECONDARY
+                            },
+                            false,
+                        );
+                    }
+                }
+                canvas.rect_stroke(
                     rect,
-                    util::initials(&bundle.name),
-                    28.0,
-                    theme::TEXT_MUTED,
-                    true,
+                    0,
+                    if response.focused {
+                        Stroke::new(3.0, theme::FOCUS)
+                    } else {
+                        Stroke::new(1.0, Color32::from_white_alpha(24))
+                    },
                 );
-            }
-            canvas.rect_stroke(
-                rect,
-                0,
-                if response.focused {
-                    Stroke::new(3.0, theme::FOCUS)
-                } else {
-                    Stroke::new(1.0, Color32::from_white_alpha(24))
-                },
-            );
-            canvas.text(
-                Pos2::new(rect.min.x, rect.max.y + 9.0),
-                Align2::LEFT_TOP,
-                util::truncate_to_width(&bundle.name, rect.width(), |text| {
-                    canvas.text_width(text, 15.0, false)
-                }),
-                15.0,
-                theme::TEXT_SECONDARY,
-                false,
-            );
-            if response.activated {
-                equip = Some(bundle.id);
-            }
+                let name = bundle.map(|bundle| bundle.name.as_str()).unwrap_or("None");
+                canvas.text(
+                    Pos2::new(rect.min.x, rect.max.y + 9.0),
+                    Align2::LEFT_TOP,
+                    util::truncate_to_width(name, rect.width(), |text| {
+                        canvas.text_width(text, 15.0, false)
+                    }),
+                    15.0,
+                    theme::TEXT_SECONDARY,
+                    false,
+                );
+                if response.activated {
+                    match bundle {
+                        Some(bundle) => equip = Some(bundle.id),
+                        None => clear = true,
+                    }
+                }
+            },
+        );
+        self.avatar_edit.scroll = scroll;
+        if clear {
+            self.clear_animations();
         }
         if let Some(bundle_id) = equip {
             self.equip_avatar_bundle(bundle_id);
@@ -1257,7 +1137,7 @@ impl App {
                 false,
             );
             if response.focused {
-                canvas.focus_ring(rect, 0);
+                canvas.focus_ring_around(rect);
             }
             if response.activated {
                 selected = Some(*asset_type);
@@ -1268,11 +1148,86 @@ impl App {
             && asset_type != self.avatar_edit.selected_type
         {
             self.avatar_edit.selected_type = asset_type;
+            self.avatar_edit.scroll = 0.0;
             self.avatar_edit.body_part_menu = false;
             self.avatar_edit.status = None;
             return true;
         }
         false
+    }
+
+    /// The control a D-pad press should move instead of moving focus: a
+    /// grabbed 2D control, or the head slider for Left/Right.
+    pub(crate) fn avatar_adjust_target(&self, direction: Dir) -> Option<String> {
+        let focused = self.focus.current.as_deref()?;
+        if self.avatar_edit.adjusting.as_deref() == Some(focused)
+            || (focused == BUILD_HEAD_ID && matches!(direction, Dir::Left | Dir::Right))
+        {
+            return Some(focused.to_owned());
+        }
+        None
+    }
+
+    pub(crate) fn adjust_avatar_control(&mut self, id: &str, direction: Dir) {
+        let (dx, dy) = match direction {
+            Dir::Left => (-1.0, 0.0),
+            Dir::Right => (1.0, 0.0),
+            Dir::Up => (0.0, -1.0),
+            Dir::Down => (0.0, 1.0),
+        };
+        // Steps match the mouse ranges in show_build: 20 stops per axis.
+        let edit = &mut self.avatar_edit;
+        match id {
+            BUILD_TYPE_ID | BUILD_SIZE_ID | BUILD_HEAD_ID => {
+                let scales = edit.scales.get_or_insert_with(default_scales);
+                match id {
+                    BUILD_TYPE_ID => {
+                        scales.proportion = (scales.proportion + dx * 0.05).clamp(0.0, 1.0);
+                        scales.body_type = (scales.body_type + dy * 0.05).clamp(0.0, 1.0);
+                    }
+                    BUILD_SIZE_ID => {
+                        scales.width = (scales.width + dx * 0.015).clamp(0.70, 1.00);
+                        scales.height = (scales.height - dy * 0.0075).clamp(0.90, 1.05);
+                    }
+                    _ => scales.head = (scales.head + dx * 0.0025).clamp(0.95, 1.00),
+                }
+            }
+            SKIN_SV_ID => {
+                edit.picker_sat = (edit.picker_sat + dx as f32 * 0.05).clamp(0.0, 1.0);
+                edit.picker_val = (edit.picker_val - dy as f32 * 0.05).clamp(0.0, 1.0);
+            }
+            SKIN_HUE_ID => {
+                edit.picker_hue = (edit.picker_hue + dy as f32 / 48.0).clamp(0.0, 1.0);
+            }
+            _ => {}
+        }
+    }
+
+    /// Registers a pointer-driven control for D-pad focus. Returns whether it
+    /// is focused and whether it is currently grabbed for adjustment.
+    fn adjustable_control(
+        &mut self,
+        canvas: &mut Canvas,
+        id: &str,
+        rect: Rect,
+        grab: bool,
+    ) -> (bool, bool) {
+        let response = canvas.focusable(id, rect, Sense::hover());
+        let mut adjusting = self.avatar_edit.adjusting.as_deref() == Some(id);
+        if adjusting && !canvas.is_focused(id) {
+            self.avatar_edit.adjusting = None;
+            adjusting = false;
+        }
+        if grab && response.activated {
+            adjusting = !adjusting;
+            self.avatar_edit.adjusting = adjusting.then(|| id.to_owned());
+        }
+        if adjusting {
+            canvas.rect_stroke(rect.expand(6.0), 0, Stroke::new(3.0, theme::ACCENT_BRIGHT));
+        } else if response.focused {
+            canvas.focus_ring_around(rect);
+        }
+        (response.focused, adjusting)
     }
 
     fn show_skin_tones(&mut self, canvas: &mut Canvas) {
@@ -1396,6 +1351,15 @@ impl App {
             ),
             Stroke::new(3.0, Color32::WHITE),
         );
+        let (sv_focused, sv_adjusting) = self.adjustable_control(canvas, SKIN_SV_ID, sv, true);
+        let (hue_focused, hue_adjusting) =
+            self.adjustable_control(canvas, SKIN_HUE_ID, hue_bar, true);
+        adjust_hint(
+            canvas,
+            Pos2::new(1340.0, 450.0),
+            sv_focused || hue_focused,
+            sv_adjusting || hue_adjusting,
+        );
 
         let fields = [
             ("Hex", self.avatar_edit.picker_hex.clone()),
@@ -1465,18 +1429,11 @@ impl App {
     }
 
     fn show_build(&mut self, canvas: &mut Canvas) {
-        let mut scales =
-            self.avatar_edit
-                .scales
-                .clone()
-                .unwrap_or_else(|| crate::models::AvatarScales {
-                    height: 1.0,
-                    width: 1.0,
-                    head: 1.0,
-                    depth: 1.0,
-                    proportion: 0.0,
-                    body_type: 0.0,
-                });
+        let mut scales = self
+            .avatar_edit
+            .scales
+            .clone()
+            .unwrap_or_else(default_scales);
 
         canvas.text(
             Pos2::new(765.0, 410.0),
@@ -1561,6 +1518,8 @@ impl App {
             scales.body_type = body_type as f64;
         }
         canvas.circle_filled(Pos2::new(knob_x, knob_y), 10.0, Color32::WHITE);
+        let (focused, adjusting) = self.adjustable_control(canvas, BUILD_TYPE_ID, triangle, true);
+        adjust_hint(canvas, Pos2::new(765.0, 660.0), focused, adjusting);
 
         canvas.text(
             Pos2::new(1120.0, 410.0),
@@ -1606,6 +1565,8 @@ impl App {
             theme::TEXT_MUTED,
             false,
         );
+        let (focused, adjusting) = self.adjustable_control(canvas, BUILD_SIZE_ID, pad, true);
+        adjust_hint(canvas, Pos2::new(1370.0, 450.0), focused, adjusting);
 
         canvas.text(
             Pos2::new(765.0, 700.0),
@@ -1639,6 +1600,22 @@ impl App {
             9.0,
             Color32::WHITE,
         );
+        let (focused, _) = self.adjustable_control(
+            canvas,
+            BUILD_HEAD_ID,
+            slider.expand2(Vec2::new(12.0, 10.0)),
+            false,
+        );
+        if focused {
+            canvas.text(
+                Pos2::new(1470.0, slider.center().y),
+                Align2::LEFT_CENTER,
+                "Left / Right to adjust",
+                14.0,
+                theme::TEXT_SECONDARY,
+                false,
+            );
+        }
 
         canvas.text(
             Pos2::new(765.0, 810.0),
@@ -1696,7 +1673,10 @@ impl App {
                 scales.body_type,
             );
         }
-        self.draw_avatar_status(canvas, "Drag the controls, then apply.");
+        self.draw_avatar_status(
+            canvas,
+            "Drag the controls or select them with the D-pad, then apply.",
+        );
     }
 
     fn draw_avatar_status(&self, canvas: &mut Canvas, fallback: &str) {
@@ -1729,125 +1709,6 @@ impl App {
         }
     }
 
-    fn show_outfits(&mut self, canvas: &mut Canvas) {
-        let outfits = self.avatar_edit.outfits.clone();
-        if outfits.is_empty() {
-            canvas.text(
-                Pos2::new(765.0, 378.0),
-                Align2::LEFT_TOP,
-                "No saved outfits yet. Put together a look, then save it below.",
-                20.0,
-                theme::TEXT_MUTED,
-                false,
-            );
-        }
-        let mut equip = None;
-        for (index, outfit) in outfits.iter().take(9).enumerate() {
-            let column = index % 3;
-            let row = index / 3;
-            let rect = Rect::from_min_size(
-                Pos2::new(765.0 + column as f32 * 318.0, 348.0 + row as f32 * 116.0),
-                Vec2::new(300.0, 96.0),
-            );
-            let response = canvas.focusable(format!("avatar:outfit:{index}"), rect, Sense::click());
-            canvas.rect_filled(
-                rect,
-                0,
-                if response.focused {
-                    Color32::from_white_alpha(20)
-                } else {
-                    theme::panel(190)
-                },
-            );
-            canvas.rect_stroke(
-                rect,
-                0,
-                if response.focused {
-                    Stroke::new(2.0, theme::FOCUS)
-                } else {
-                    Stroke::new(1.0, Color32::from_white_alpha(22))
-                },
-            );
-            canvas.text(
-                Pos2::new(rect.min.x + 20.0, rect.min.y + 32.0),
-                Align2::LEFT_CENTER,
-                util::truncate_to_width(&outfit.name, rect.width() - 118.0, |text| {
-                    canvas.text_width(text, 22.0, false)
-                }),
-                22.0,
-                theme::TEXT_PRIMARY,
-                false,
-            );
-            canvas.text(
-                Pos2::new(rect.min.x + 20.0, rect.min.y + 66.0),
-                Align2::LEFT_CENTER,
-                format!("{} items", outfit.assets.len()),
-                16.0,
-                theme::TEXT_MUTED,
-                false,
-            );
-            canvas.text(
-                Pos2::new(rect.max.x - 26.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                "EQUIP",
-                17.0,
-                if response.focused {
-                    theme::FOCUS
-                } else {
-                    theme::ACCENT_BRIGHT
-                },
-                false,
-            );
-            if response.activated {
-                equip = Some(index);
-            }
-        }
-
-        let field = Rect::from_min_size(Pos2::new(765.0, 708.0), Vec2::new(420.0, 52.0));
-        canvas.rect_filled(field, 0, theme::panel(220));
-        canvas.rect_stroke(
-            field,
-            0,
-            if canvas.is_focused("avatar:outfit-name") {
-                Stroke::new(2.0, theme::ACCENT)
-            } else {
-                Stroke::new(1.0, Color32::from_white_alpha(28))
-            },
-        );
-        let response = canvas.ui.put(
-            canvas.screen_rect(field),
-            egui::TextEdit::singleline(&mut self.avatar_edit.outfit_name)
-                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 14)))
-                .hint_text("Outfit name")
-                .font(egui::FontId::new(
-                    20.0 * canvas.scale,
-                    egui::FontFamily::Proportional,
-                ))
-                .text_color(theme::TEXT_PRIMARY)
-                .align(egui::Align2::LEFT_CENTER)
-                .min_size(canvas.screen_rect(field).size()),
-        );
-        if response.clicked() {
-            canvas.focus.set("avatar:outfit-name");
-        }
-        if screens::button(
-            canvas,
-            "avatar:save-outfit",
-            Rect::from_min_size(Pos2::new(1205.0, 708.0), Vec2::new(240.0, 52.0)),
-            "Save Outfit",
-            ButtonKind::Primary,
-            true,
-        ) {
-            self.save_current_outfit();
-        }
-
-        if let Some(index) = equip {
-            self.equip_outfit(index);
-            return;
-        }
-        self.draw_avatar_status(canvas, "Select an outfit to equip it.");
-    }
-
     fn show_friends_tab(&mut self, canvas: &mut Canvas) {
         let data = self.session.as_ref().map(|session| {
             (
@@ -1865,49 +1726,21 @@ impl App {
 
         screens::section_label(canvas, 100.0, 252.0, "Friends");
 
-        let add_rect = Rect::from_min_size(Pos2::new(1580.0, 160.0), Vec2::new(240.0, 100.0));
+        // The tile is exactly what the outline draws around, so hovering
+        // anywhere else does not select it.
+        let add_rect = Rect::from_min_size(Pos2::new(1670.0, 134.0), Vec2::new(150.0, 142.0));
         let add = canvas.focusable("friends:add", add_rect, Sense::click());
-        let add_center = Pos2::new(add_rect.center().x, add_rect.min.y + 32.0);
-        canvas.circle_filled(
-            add_center,
-            30.0,
-            Color32::from_rgba_unmultiplied(40, 52, 60, 220),
-        );
-        canvas.circle_stroke(
-            add_center,
-            30.0,
-            Stroke::new(1.0, Color32::from_white_alpha(45)),
-        );
-        let icon_color = theme::TEXT_PRIMARY;
-        // A clean outlined person with a separate plus, instead of the old
-        // lone line that read as a minus sign.
-        canvas.circle_stroke(
-            Pos2::new(add_center.x - 7.0, add_center.y - 8.0),
-            6.0,
-            Stroke::new(1.6, icon_color),
-        );
-        canvas.rect_stroke(
-            Rect::from_min_size(
-                Pos2::new(add_center.x - 15.0, add_center.y + 2.0),
-                Vec2::new(16.0, 11.0),
-            ),
-            4,
-            Stroke::new(1.6, icon_color),
-        );
-        canvas.line(
-            Pos2::new(add_center.x + 9.0, add_center.y - 8.0),
-            Pos2::new(add_center.x + 17.0, add_center.y - 8.0),
-            Stroke::new(2.0, icon_color),
-        );
-        canvas.line(
-            Pos2::new(add_center.x + 13.0, add_center.y - 12.0),
-            Pos2::new(add_center.x + 13.0, add_center.y - 4.0),
-            Stroke::new(2.0, icon_color),
-        );
+        let add_center = Pos2::new(add_rect.center().x, add_rect.min.y + 56.0);
+        let icon_color = if add.focused {
+            theme::FOCUS
+        } else {
+            theme::TEXT_PRIMARY
+        };
+        add_friend_glyph(canvas, add_center, icon_color);
         canvas.text_centered(
             Rect::from_min_size(
-                Pos2::new(add_rect.min.x, add_rect.min.y + 66.0),
-                Vec2::new(add_rect.width(), 28.0),
+                Pos2::new(add_rect.min.x, add_center.y + 38.0),
+                Vec2::new(add_rect.width(), 26.0),
             ),
             "Add Friends",
             18.0,
@@ -1918,12 +1751,8 @@ impl App {
             },
             false,
         );
-        if add.focused || add.hovered {
-            let outline = Rect::from_center_size(
-                Pos2::new(add_center.x, add_center.y + 18.0),
-                Vec2::splat(112.0),
-            );
-            canvas.rect_stroke(outline, 0, Stroke::new(4.0, theme::FOCUS));
+        if add.focused {
+            canvas.focus_ring(add_rect, 0);
         }
         if add.activated {
             self.open_add_friend(None);
@@ -2027,7 +1856,7 @@ impl App {
             let head = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(64.0));
             match textures.get(index).and_then(|texture| texture.as_ref()) {
                 Some(texture) => canvas.image_cover(texture, head, Color32::WHITE),
-                None => draw_avatar_box(canvas, head),
+                None => screens::default_profile(canvas, head),
             }
             canvas.text_with_shadow(
                 Pos2::new(x + 80.0, y + 18.0),
@@ -2055,32 +1884,18 @@ impl App {
                 theme::TEXT_MUTED,
                 false,
             );
-            if row.online
-                && row.place_id > 0
-                && screens::button(
-                    canvas,
-                    &format!("friends:join:{}", row.user_id),
-                    Rect::from_min_size(Pos2::new(1500.0, y + 12.0), Vec2::new(140.0, 44.0)),
-                    "Join",
-                    ButtonKind::Play,
-                    true,
-                )
-            {
-                self.open_launch(
-                    format!("{}'s game", row.name),
-                    row.place_id,
-                    Screen::Placeholder,
-                );
-                return;
-            }
             if row_response.activated {
-                self.open_profile(
-                    row.user_id,
-                    row.name.clone(),
-                    row.username.clone(),
-                    row.headshot_url.clone(),
-                    row.presence.clone(),
-                    row.place_id,
+                canvas.painter = original_painter;
+                self.open_person_sidebar(
+                    Person {
+                        user_id: row.user_id,
+                        name: row.name.clone(),
+                        username: row.username.clone(),
+                        headshot_url: row.headshot_url.clone(),
+                        presence: row.presence.clone(),
+                        place_id: if row.online { row.place_id } else { 0 },
+                    },
+                    true,
                     Screen::Placeholder,
                 );
                 return;
@@ -2248,19 +2063,107 @@ fn friend_row(
     }
 }
 
-fn draw_avatar_box(canvas: &Canvas, rect: Rect) {
-    canvas.rect_filled(rect, 0, theme::PANEL_SOLID);
-    let size = rect.width().min(rect.height());
-    let silhouette = Color32::from_rgb(74, 100, 116);
-    let center_x = rect.center().x;
-    let head_radius = size * 0.19;
-    let head_center = Pos2::new(center_x, rect.min.y + size * 0.37);
-    canvas.circle_filled(head_center, head_radius, silhouette);
-    let body = Rect::from_min_max(
-        Pos2::new(center_x - size * 0.30, head_center.y + head_radius * 0.75),
-        Pos2::new(center_x + size * 0.30, rect.max.y),
+fn default_scales() -> crate::models::AvatarScales {
+    crate::models::AvatarScales {
+        height: 1.0,
+        width: 1.0,
+        head: 1.0,
+        depth: 1.0,
+        proportion: 0.0,
+        body_type: 0.0,
+    }
+}
+
+/// One-line hint under a focused pointer control.
+fn adjust_hint(canvas: &Canvas, pos: Pos2, focused: bool, adjusting: bool) {
+    let hint = if adjusting {
+        "D-pad to adjust, A to finish"
+    } else if focused {
+        "Press A to adjust"
+    } else {
+        return;
+    };
+    canvas.text(
+        pos,
+        Align2::LEFT_CENTER,
+        hint,
+        14.0,
+        theme::TEXT_SECONDARY,
+        false,
     );
-    canvas.rect_filled(body, (size * 0.16) as u8, silhouette);
+}
+
+fn is_worn(edit: &crate::app::AvatarEditState, item: &InventoryItem) -> bool {
+    // Emotes live in their own equipped list, not in the worn assets.
+    if item.asset_type == 61 {
+        edit.emotes
+            .iter()
+            .any(|emote| emote.asset_id == item.asset_id)
+    } else {
+        edit.worn
+            .iter()
+            .any(|asset| asset.id == item.asset_id && asset.asset_type.id == item.asset_type)
+    }
+}
+
+/// Inventory tile: thumbnail (or initials), green frame when worn, caption.
+#[allow(clippy::too_many_arguments)]
+fn item_tile(
+    canvas: &mut Canvas,
+    id: &str,
+    rect: Rect,
+    hit: Rect,
+    texture: Option<&TextureHandle>,
+    item: &InventoryItem,
+    worn: bool,
+    label_size: f32,
+) -> bool {
+    let response = canvas.focusable(id, hit, Sense::click());
+    match texture {
+        Some(texture) => canvas.image_cover(texture, rect, Color32::WHITE),
+        None => {
+            canvas.rect_filled(rect, 0, Color32::from_rgb(37, 70, 82));
+            canvas.text_centered(
+                rect,
+                util::initials(&item.name),
+                rect.width() * 0.18,
+                theme::TEXT_MUTED,
+                true,
+            );
+        }
+    }
+    canvas.rect_stroke(
+        rect,
+        0,
+        if worn {
+            Stroke::new(3.0, theme::SUCCESS)
+        } else {
+            Stroke::new(1.0, Color32::from_white_alpha(22))
+        },
+    );
+    if response.focused {
+        canvas.focus_ring(rect, 0);
+    }
+    let label = if item.name.is_empty() {
+        format!("Item {}", item.asset_id)
+    } else {
+        item.name.clone()
+    };
+    canvas.text(
+        Pos2::new(rect.min.x, rect.max.y + label_size * 0.6),
+        Align2::LEFT_TOP,
+        util::truncate_to_width(&label, rect.width(), |text| {
+            canvas.text_width(text, label_size, false)
+        }),
+        label_size,
+        if worn {
+            theme::SUCCESS
+        } else {
+            theme::TEXT_SECONDARY
+        },
+        false,
+    );
+    response.activated
 }
 
 fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
@@ -2307,4 +2210,42 @@ fn skin_color_for_part(colors: &BodyColors, part: SkinPart) -> u64 {
         SkinPart::LeftLeg => colors.left_leg,
         SkinPart::RightLeg => colors.right_leg,
     }
+}
+
+/// Add Friends glyph in the 2016 icon style: a 2 px ring like the rating
+/// thumbs, around a solid head-and-shoulders bust with a bold plus.
+fn add_friend_glyph(canvas: &Canvas, center: Pos2, color: Color32) {
+    // Dark disc keeps the glyph readable over bright frames of the video.
+    canvas.circle_filled(
+        center,
+        30.0,
+        Color32::from_rgba_unmultiplied(20, 30, 38, 200),
+    );
+    canvas.circle_stroke(center, 30.0, Stroke::new(2.0, color));
+
+    let person_x = center.x - 5.0;
+    canvas.circle_filled(Pos2::new(person_x, center.y - 8.0), 7.5, color);
+    let base_y = center.y + 16.0;
+    let shoulders: Vec<Pos2> = (0..=16)
+        .map(|step| {
+            let angle = std::f32::consts::PI * (1.0 + step as f32 / 16.0);
+            canvas.pos(person_x + 13.0 * angle.cos(), base_y + 13.0 * angle.sin())
+        })
+        .collect();
+    canvas
+        .painter
+        .add(egui::Shape::convex_polygon(shoulders, color, Stroke::NONE));
+
+    let plus = Pos2::new(center.x + 13.0, center.y - 6.0);
+    let stroke = Stroke::new(3.0, color);
+    canvas.line(
+        Pos2::new(plus.x - 6.0, plus.y),
+        Pos2::new(plus.x + 6.0, plus.y),
+        stroke,
+    );
+    canvas.line(
+        Pos2::new(plus.x, plus.y - 6.0),
+        Pos2::new(plus.x, plus.y + 6.0),
+        stroke,
+    );
 }

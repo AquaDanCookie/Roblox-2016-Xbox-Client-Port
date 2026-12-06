@@ -65,7 +65,7 @@ impl App {
                 Some(texture) => {
                     canvas.image_contain(texture, avatar_panel.shrink(48.0), Color32::WHITE)
                 }
-                None => draw_profile_silhouette(canvas, avatar_panel.shrink(80.0)),
+                None => screens::default_profile(canvas, avatar_panel.shrink(80.0)),
             },
         }
         canvas.rect_stroke(
@@ -77,7 +77,7 @@ impl App {
         let head = Rect::from_min_size(Pos2::new(680.0, 180.0), Vec2::splat(108.0));
         match &headshot {
             Some(texture) => canvas.image_cover(texture, head, Color32::WHITE),
-            None => draw_profile_silhouette(canvas, head),
+            None => screens::default_profile(canvas, head),
         }
         canvas.rect_stroke(head, 0, Stroke::new(1.0, Color32::from_white_alpha(40)));
 
@@ -196,11 +196,9 @@ impl App {
                 true,
             )
         {
-            self.open_launch(
-                format!("{display}'s game"),
-                self.profile.place_id,
-                Screen::Profile,
-            );
+            let target =
+                self.friend_launch_target(self.profile.user_id, &display, self.profile.place_id);
+            self.open_launch(target, Screen::Profile);
             return;
         }
 
@@ -307,19 +305,4 @@ fn is_wearable(asset: &AvatarAsset) -> bool {
         asset.asset_type.id,
         2 | 8 | 11 | 12 | 18 | 41 | 42 | 43 | 44 | 45 | 46 | 47
     )
-}
-
-fn draw_profile_silhouette(canvas: &Canvas, rect: Rect) {
-    canvas.rect_filled(rect, 0, theme::PANEL_SOLID);
-    let size = rect.width().min(rect.height());
-    let silhouette = Color32::from_rgb(74, 100, 116);
-    let center_x = rect.center().x;
-    let head_radius = size * 0.19;
-    let head_center = Pos2::new(center_x, rect.min.y + size * 0.37);
-    canvas.circle_filled(head_center, head_radius, silhouette);
-    let body = Rect::from_min_max(
-        Pos2::new(center_x - size * 0.30, head_center.y + head_radius * 0.75),
-        Pos2::new(center_x + size * 0.30, rect.max.y),
-    );
-    canvas.rect_filled(body, (size * 0.16) as u8, silhouette);
 }

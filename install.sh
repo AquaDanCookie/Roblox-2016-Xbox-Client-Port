@@ -26,14 +26,38 @@ for size in "${icon_sizes[@]}"; do
     install -Dm644 "$root/packaging/icons/${size}x${size}.png" \
         "${HOME}/.local/share/icons/hicolor/${size}x${size}/apps/roblox-2016-xbox.png"
 done
-sed -i "s|^Icon=.*|Icon=${icon_file}|" "$applications_dir/roblox-2016-xbox.desktop"
+# Absolute paths: desktop sessions often lack ~/.local/bin in PATH, and a
+# failing TryExec hides the menu entry entirely.
+sed -i \
+    -e "s|^Icon=.*|Icon=${icon_file}|" \
+    -e "s|^Exec=.*|Exec=${bin_dir}/roblox-2016-xbox|" \
+    -e "s|^TryExec=.*|TryExec=${bin_dir}/roblox-2016-xbox|" \
+    "$applications_dir/roblox-2016-xbox.desktop"
 
+# Release media goes to bundled/ and is replaced on every install, so
+# upgrades pick up new files. The music, sounds and background folders next
+# to it are user overrides and are never touched.
+bundled_dir="$data_dir/bundled/assets"
 if [[ -d "$root/assets" ]]; then
-    install -d "$data_dir"
+    rm -rf "$data_dir/bundled"
+    install -d "$bundled_dir"
     for category in music sounds background; do
         if [[ -d "$root/assets/$category" ]]; then
-            install -d "$data_dir/$category"
-            cp -an "$root/assets/$category/." "$data_dir/$category/"
+            cp -a "$root/assets/$category" "$bundled_dir/"
+            # Older installers copied the release media into the override
+            # folders, sometimes under another name. Remove any file there
+            # that is byte-identical to a release file, so it stops shadowing
+            # the better versions that ship now.
+            if [[ -d "$data_dir/$category" ]]; then
+                while IFS= read -r -d '' copy; do
+                    while IFS= read -r -d '' file; do
+                        if cmp -s "$file" "$copy"; then
+                            rm -f "$copy"
+                            break
+                        fi
+                    done < <(find "$root/assets/$category" -type f -size "$(stat -c %s "$copy")c" -print0)
+                done < <(find "$data_dir/$category" -type f -print0)
+            fi
         fi
     done
 fi
@@ -54,8 +78,8 @@ echo "  $applications_dir/roblox-2016-xbox.desktop"
 echo "  $icon_file"
 echo "  hicolor app icons: ${icon_sizes[*]}"
 if [[ -d "$root/assets" ]]; then
-    echo "  media assets: $data_dir"
+    echo "  media assets: $bundled_dir"
 fi
 echo
-echo "If the launcher does not appear, make sure ~/.local/bin is in PATH."
-echo "User data, music, and background videos are kept in ~/.local/share/roblox-2016-xbox."
+echo "To replace the menu music, sounds or background video, put your files in"
+echo "$data_dir/music, sounds or background."

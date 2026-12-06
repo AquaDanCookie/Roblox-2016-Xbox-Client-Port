@@ -88,7 +88,13 @@ impl App {
                     .align(egui::Align2::LEFT_CENTER)
                     .min_size(text_rect.size()),
             );
-            if self.add_friend.editing && !edit.has_focus() {
+            if edit.lost_focus() {
+                // Enter submits; a click elsewhere just releases the field.
+                self.add_friend.editing = false;
+                if canvas.ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    self.submit_add_friend();
+                }
+            } else if self.add_friend.editing && !edit.has_focus() {
                 edit.request_focus();
             }
             if !self.add_friend.editing && edit.has_focus() {

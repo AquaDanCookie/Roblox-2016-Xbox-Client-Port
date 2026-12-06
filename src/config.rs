@@ -24,6 +24,18 @@ pub struct Config {
     pub game_scroll_speed: f32,
     #[serde(default)]
     pub window_maximized: bool,
+    #[serde(default)]
+    pub classic_cursor: bool,
+    /// The light 2014-2021 arrow instead of the black one.
+    #[serde(default)]
+    pub classic_cursor_white: bool,
+    /// Draw the classic arrow in this menu instead of the system pointer.
+    #[serde(default)]
+    pub shell_classic_cursor: bool,
+    #[serde(default)]
+    pub classic_font: bool,
+    #[serde(default)]
+    pub overlay_user_files: bool,
 }
 
 fn default_volume() -> f32 {
@@ -51,6 +63,11 @@ impl Default for Config {
             settings_tab: 0,
             game_scroll_speed: 1.0,
             window_maximized: false,
+            classic_cursor: false,
+            classic_cursor_white: false,
+            shell_classic_cursor: false,
+            classic_font: false,
+            overlay_user_files: false,
         }
     }
 }
@@ -101,6 +118,14 @@ pub struct Paths {
     pub project_dir: PathBuf,
 }
 
+fn data_home() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// Locates the folder that contains the runtime `assets` directory.
 ///
 /// Release builds ship `assets/` next to the binary. Development runs from
@@ -121,6 +146,12 @@ fn runtime_project_dir() -> PathBuf {
         if current_dir.join("assets").is_dir() {
             return current_dir;
         }
+    }
+
+    // install.sh copies the release media here for the ~/.local/bin binary.
+    let installed = data_home().join("roblox-2016-xbox/bundled");
+    if installed.join("assets").is_dir() {
+        return installed;
     }
 
     std::env::current_exe()
@@ -166,16 +197,17 @@ impl Paths {
         self.project_dir.join("assets")
     }
 
+    /// User folders come first so a file placed there replaces the bundled one.
     pub fn music_dir(&self) -> PathBuf {
-        self.project_assets_dir().join("music")
-    }
-
-    fn fallback_music_dir(&self) -> PathBuf {
         self.data_dir.join("music")
     }
 
+    fn bundled_music_dir(&self) -> PathBuf {
+        self.project_assets_dir().join("music")
+    }
+
     pub fn music_file(&self) -> Option<PathBuf> {
-        for dir in [self.music_dir(), self.fallback_music_dir()] {
+        for dir in [self.music_dir(), self.bundled_music_dir()] {
             if let Some(path) = ["menu.mp3", "menu.wav", "menu.flac"]
                 .iter()
                 .map(|name| dir.join(name))
@@ -188,15 +220,15 @@ impl Paths {
     }
 
     pub fn sounds_dir(&self) -> PathBuf {
-        self.project_assets_dir().join("sounds")
-    }
-
-    fn fallback_sounds_dir(&self) -> PathBuf {
         self.data_dir.join("sounds")
     }
 
+    fn bundled_sounds_dir(&self) -> PathBuf {
+        self.project_assets_dir().join("sounds")
+    }
+
     pub fn sfx_file(&self, name: &str) -> Option<PathBuf> {
-        for dir in [self.sounds_dir(), self.fallback_sounds_dir()] {
+        for dir in [self.sounds_dir(), self.bundled_sounds_dir()] {
             if let Some(path) = ["mp3", "wav", "flac"]
                 .iter()
                 .map(|extension| dir.join(format!("{name}.{extension}")))
@@ -209,22 +241,24 @@ impl Paths {
     }
 
     pub fn background_dir(&self) -> PathBuf {
-        self.project_assets_dir().join("background")
-    }
-
-    fn fallback_background_dir(&self) -> PathBuf {
         self.data_dir.join("background")
     }
 
+    fn bundled_background_dir(&self) -> PathBuf {
+        self.project_assets_dir().join("background")
+    }
+
     pub fn background_video_file(&self) -> Option<PathBuf> {
+        // The 4K master looks best; the others are lower-resolution copies.
         let preferred = [
+            "menu_4k.webm",
             "menu.mp4",
             "menu.webm",
             "menu.mkv",
             "menu.mov",
             "background.mp4",
         ];
-        for dir in [self.background_dir(), self.fallback_background_dir()] {
+        for dir in [self.background_dir(), self.bundled_background_dir()] {
             if let Some(path) = preferred
                 .iter()
                 .map(|name| dir.join(name))
@@ -262,38 +296,38 @@ impl Paths {
         self.cache_dir.join("thumbnails")
     }
 
-    pub fn outfits_file(&self, user_id: u64) -> PathBuf {
-        self.data_dir
-            .join("outfits")
-            .join(format!("{user_id}.json"))
-    }
-
     pub fn screenshot_dir(&self) -> PathBuf {
         self.state_dir.join("screenshots")
     }
 
-    /// Phase 2: read-only Sober session import.
-    pub fn sober_cookie_file(&self) -> PathBuf {
+    pub fn history_dir(&self) -> PathBuf {
+        self.data_dir.join("history")
+    }
+
+    /// Sober's per-user Flatpak folder.
+    pub fn sober_root(&self) -> PathBuf {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        home.join(".var/app/org.vinegarhq.Sober/data/sober/cookies")
+        home.join(".var/app/org.vinegarhq.Sober")
+    }
+
+    /// Read-only Sober session import.
+    pub fn sober_cookie_file(&self) -> PathBuf {
+        self.sober_root().join("data/sober/cookies")
     }
 
     pub fn sober_log_dir(&self) -> PathBuf {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        home.join(".var/app/org.vinegarhq.Sober/data/sober/sober_logs")
+        self.sober_root().join("data/sober/sober_logs")
     }
 
     pub fn ensure_directories(&self) {
         for path in [
             self.config_dir.clone(),
             self.data_dir.clone(),
-            self.fallback_music_dir(),
-            self.fallback_sounds_dir(),
-            self.fallback_background_dir(),
+            self.music_dir(),
+            self.sounds_dir(),
+            self.background_dir(),
             self.cache_dir.clone(),
             self.thumbnail_dir(),
             self.state_dir.clone(),
@@ -306,10 +340,13 @@ impl Paths {
 }
 
 pub fn open_path(path: &Path) -> Result<(), String> {
-    std::process::Command::new("xdg-open")
-        .arg(path)
-        .spawn()
-        .map(|_| ())
+    if !path.exists() {
+        std::fs::create_dir_all(path)
+            .map_err(|error| format!("could not create {}: {error}", path.display()))?;
+    }
+    let mut command = std::process::Command::new("xdg-open");
+    command.arg(path);
+    crate::util::spawn_detached(command)
         .map_err(|error| format!("could not open {}: {error}", path.display()))
 }
 
@@ -327,10 +364,7 @@ mod tests {
                 .join("background/menu.mp4")
                 .is_file()
         );
-
-        let music = paths.music_file().expect("bundled menu music");
-        assert!(music.starts_with(paths.project_assets_dir()));
-        let video = paths.background_video_file().expect("bundled background");
-        assert!(video.starts_with(paths.project_assets_dir()));
+        assert!(paths.music_file().is_some());
+        assert!(paths.background_video_file().is_some());
     }
 }

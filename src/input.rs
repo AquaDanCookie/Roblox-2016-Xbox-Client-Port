@@ -110,9 +110,10 @@ impl Gamepad {
                 None
             }
         } else if vertical > 0.55 {
-            Some(Dir::Down)
-        } else if vertical < -0.55 {
+            // gilrs reports up as positive on the Y axes.
             Some(Dir::Up)
+        } else if vertical < -0.55 {
+            Some(Dir::Down)
         } else {
             None
         };
@@ -172,8 +173,8 @@ fn axis_direction(axis: Axis, value: f32) -> Option<Dir> {
     match axis {
         Axis::DPadX if value > 0.0 => Some(Dir::Right),
         Axis::DPadX => Some(Dir::Left),
-        Axis::DPadY if value > 0.0 => Some(Dir::Down),
-        Axis::DPadY => Some(Dir::Up),
+        Axis::DPadY if value > 0.0 => Some(Dir::Up),
+        Axis::DPadY => Some(Dir::Down),
         _ => None,
     }
 }

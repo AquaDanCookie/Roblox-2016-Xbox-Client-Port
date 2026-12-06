@@ -134,7 +134,7 @@ impl App {
             }
             None => match &headshot_texture {
                 Some(texture) => canvas.image_cover(texture, avatar_rect, Color32::WHITE),
-                None => draw_avatar(canvas, avatar_rect),
+                None => screens::default_profile(canvas, avatar_rect),
             },
         }
 
@@ -169,7 +169,7 @@ impl App {
         screens::section_label(canvas, 100.0, FRIEND_LABEL_Y, "Friend Activity");
         let friends_rect =
             Rect::from_min_size(Pos2::new(AVATAR_X, FRIEND_TOP), Vec2::new(AVATAR_W, 300.0));
-        if let Some((name, place_id)) = draw_friend_activity(
+        if let Some((user_id, name, place_id)) = draw_friend_activity(
             canvas,
             friends_rect,
             &account,
@@ -177,7 +177,8 @@ impl App {
             &mut self.home_friends_scroll,
             &mut self.scroll_drag,
         ) {
-            self.open_launch(format!("{name}'s game"), place_id, Screen::Home);
+            let target = self.friend_launch_target(user_id, &name, place_id);
+            self.open_launch(target, Screen::Home);
             return;
         }
         if !account.signed_in {
@@ -414,6 +415,9 @@ impl App {
     }
 }
 
+/// How far the outline drawn around a button reaches past it.
+const JOIN_OUTLINE: f32 = 24.0;
+
 fn draw_friend_activity(
     canvas: &mut Canvas,
     rect: Rect,
@@ -421,7 +425,7 @@ fn draw_friend_activity(
     textures: &[Option<TextureHandle>],
     scroll: &mut f32,
     scroll_drag: &mut Option<screens::ScrollDrag>,
-) -> Option<(String, u64)> {
+) -> Option<(u64, String, u64)> {
     if !account.signed_in {
         canvas.text_centered_with_shadow(
             Rect::from_min_size(
@@ -479,7 +483,12 @@ fn draw_friend_activity(
     }
     *scroll = (*scroll).clamp(0.0, max_scroll);
 
-    let clip = canvas.screen_rect(rect);
+    // Clip only vertically for scrolling; sideways the Join outline, which is
+    // drawn around the button, may reach past the list edge.
+    let clip = canvas.screen_rect(Rect::from_min_max(
+        Pos2::new(rect.min.x - JOIN_OUTLINE, rect.min.y),
+        Pos2::new(rect.max.x + JOIN_OUTLINE, rect.max.y),
+    ));
     let clipped = canvas.painter.with_clip_rect(clip);
     let original_painter = std::mem::replace(&mut canvas.painter, clipped);
     for (index, friend) in account.friends.iter().enumerate() {
@@ -490,9 +499,9 @@ fn draw_friend_activity(
         let head = Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::splat(72.0));
         match textures.get(index).and_then(|texture| texture.as_ref()) {
             Some(texture) => canvas.image_cover(texture, head, Color32::WHITE),
-            None => draw_friend_icon(canvas, head),
+            None => screens::default_profile(canvas, head),
         }
-        let name = util::truncate_to_width(&friend.name, rect.width() - 240.0, |text| {
+        let name = util::truncate_to_width(&friend.name, rect.width() - 270.0, |text| {
             canvas.text_width(text, 34.0, false)
         });
         canvas.text_with_shadow(
@@ -513,7 +522,7 @@ fn draw_friend_activity(
                 theme::TEXT_MUTED
             },
         );
-        let presence = util::truncate_to_width(&friend.presence, rect.width() - 250.0, |text| {
+        let presence = util::truncate_to_width(&friend.presence, rect.width() - 290.0, |text| {
             canvas.text_width(text, 24.0, false)
         });
         canvas.text_with_shadow(
@@ -529,8 +538,9 @@ fn draw_friend_activity(
             && screens::button(
                 canvas,
                 &format!("home:friend-join:{}", friend.user_id),
+                // Clear of the scrollbar at the right edge.
                 Rect::from_min_size(
-                    Pos2::new(rect.max.x - 112.0, y + 24.0),
+                    Pos2::new(rect.max.x - 112.0 - 22.0, y + 24.0),
                     Vec2::new(112.0, 44.0),
                 ),
                 "Join",
@@ -539,7 +549,7 @@ fn draw_friend_activity(
             )
         {
             canvas.painter = original_painter;
-            return Some((friend.name.clone(), friend.place_id));
+            return Some((friend.user_id, friend.name.clone(), friend.place_id));
         }
         if index + 1 < account.friends.len() {
             canvas.line(
@@ -565,27 +575,4 @@ fn draw_friend_activity(
         scroll_drag,
     );
     None
-}
-
-fn draw_friend_icon(canvas: &Canvas, rect: Rect) {
-    draw_profile_silhouette(canvas, rect);
-}
-
-fn draw_avatar(canvas: &Canvas, rect: Rect) {
-    draw_profile_silhouette(canvas, rect);
-}
-
-fn draw_profile_silhouette(canvas: &Canvas, rect: Rect) {
-    canvas.rect_filled(rect, 0, Color32::from_rgb(40, 61, 71));
-    let size = rect.width().min(rect.height());
-    let silhouette = Color32::from_rgb(74, 100, 116);
-    let center_x = rect.center().x;
-    let head_radius = size * 0.19;
-    let head_center = Pos2::new(center_x, rect.min.y + size * 0.37);
-    canvas.circle_filled(head_center, head_radius, silhouette);
-    let body = Rect::from_min_max(
-        Pos2::new(center_x - size * 0.30, head_center.y + head_radius * 0.75),
-        Pos2::new(center_x + size * 0.30, rect.max.y),
-    );
-    canvas.rect_filled(body, (size * 0.16) as u8, silhouette);
 }

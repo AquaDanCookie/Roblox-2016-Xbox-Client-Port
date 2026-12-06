@@ -92,6 +92,8 @@ impl SessionStore {
         if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
             && entry.set_password(token).is_ok()
         {
+            // Drop a token left in the fallback file by an earlier session.
+            let _ = std::fs::remove_file(self.paths.data_dir.join("session"));
             return SessionStorage::Keyring;
         }
 
@@ -186,8 +188,10 @@ fn write_private(path: &Path, value: &str) -> std::io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(path)?;
+    // `mode` only applies to new files; tighten an existing one before the
+    // token is written into it.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.write_all(value.as_bytes())?;
     file.sync_all()?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(())
 }

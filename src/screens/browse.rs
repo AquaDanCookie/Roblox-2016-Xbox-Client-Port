@@ -29,17 +29,12 @@ impl App {
         // one end of the list.
         canvas.hover_enabled = false;
 
-        let mut page_slide = {
-            let open_t = (self.browse.opened_at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
-            let open_ease = 1.0 - (1.0 - open_t).powi(3);
-            (1.0 - open_ease) * 180.0
-        };
+        let mut page_slide = (1.0 - theme::popup_progress(self.browse.opened_at)) * 180.0;
         if let Some(start) = self.browse.closing_at {
-            let close_t = (start.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
-            let close_ease = close_t * close_t * (3.0 - 2.0 * close_t);
-            page_slide = close_ease * 180.0;
+            let close = theme::popup_progress(start);
+            page_slide = close * 180.0;
             canvas.input_enabled = false;
-            if close_t >= 1.0 {
+            if close >= 1.0 {
                 self.goto(self.browse.from);
                 return;
             }
@@ -129,45 +124,33 @@ impl App {
             return;
         }
 
-        let dt = canvas.ui.input(|input| input.stable_dt).clamp(0.0, 0.05);
-        self.browse.wheel_cooldown = (self.browse.wheel_cooldown - dt).max(0.0);
-        let wheel = canvas.ui.input(|input| input.smooth_scroll_delta.y);
-        self.browse.wheel_accum = (self.browse.wheel_accum
-            + wheel * self.config.game_scroll_speed.clamp(0.25, 2.0))
-        .clamp(-160.0, 160.0);
-        const WHEEL_STEP: f32 = 28.0;
-        if self.browse.wheel_cooldown == 0.0 && self.browse.wheel_accum.abs() >= WHEEL_STEP {
-            let length = games.len();
-            let delta = if self.browse.wheel_accum > 0.0 { -1 } else { 1 };
-            self.browse.selected =
-                (self.browse.selected as isize + delta).clamp(0, length as isize - 1) as usize;
-            self.browse.scroll_pos = self.browse.selected as f32;
-            self.browse.wheel_accum = 0.0;
-            self.browse.wheel_cooldown = 0.10;
-            canvas
-                .focus
-                .set(format!("browse:card:{}", self.browse.selected));
-            canvas.sfx.push(Sfx::Navigate);
-        }
-        let selected = self.browse.selected.min(games.len() - 1);
-        self.browse.selected = selected;
+        let last = games.len() - 1;
+        let dt = canvas.ui.input(|input| input.stable_dt);
+        let scroll_input = screens::scroll_input(canvas, self.config.game_scroll_speed);
+        let input = scroll_input.distance / (CARD_SIZE + CARD_GAP);
+        // One wheel notch moves exactly one card.
+        self.browse.glide.nudge(scroll_input.notches);
+        self.browse.glide.update(dt, input, last as f32);
+        let scrolled = input != 0.0 || scroll_input.notches != 0.0;
+        let position = self.browse.glide.pos;
 
-        let follow = (1.0 - (-18.0 * dt).exp()).clamp(0.0, 1.0);
-        if self.browse.card_rects.len() != games.len() {
-            self.browse.card_rects = (0..games.len())
-                .map(|index| card_rect(index, selected))
-                .collect();
+        // The big card is whichever card the carousel is on or heading to.
+        let heading = (self.browse.glide.current().round().max(0.0) as usize).min(last);
+        if heading != self.browse.selected {
+            self.browse.selected = heading;
+            canvas.focus.set(format!("browse:card:{heading}"));
+            if scrolled || self.browse.glide.current() == heading as f32 {
+                canvas.sfx.push(Sfx::Navigate);
+            }
         }
-        for (index, current) in self.browse.card_rects.iter_mut().enumerate() {
-            *current = lerp_rect(*current, card_rect(index, selected), follow);
-        }
-        let rects = self.browse.card_rects.clone();
+        let selected = self.browse.selected;
 
         self.ensure_thumbnails_for(&games);
 
         let mut activate = None;
+        let mut picked = None;
         for (index, game) in games.iter().enumerate() {
-            let rect = rects[index];
+            let rect = card_rect(index as f32 - position);
             if rect.max.x < 0.0 || rect.min.x > theme::CANVAS_W {
                 continue;
             }
@@ -181,23 +164,30 @@ impl App {
                 if index == selected {
                     activate = Some((game.universe_id, game.root_place_id));
                 } else {
-                    self.browse.selected = index;
-                    self.browse.scroll_pos = index as f32;
+                    picked = Some(index);
                 }
             }
         }
 
-        if let Some(id) = canvas.focus.current.as_deref()
+        // Keyboard focus moved to another card (Tab, D-pad).
+        if picked.is_none()
+            && let Some(id) = canvas.focus.current.as_deref()
             && let Some(index) = id
                 .strip_prefix("browse:card:")
                 .and_then(|value| value.parse::<usize>().ok())
             && index < games.len()
+            && index != selected
         {
+            picked = Some(index);
+        }
+        if let Some(index) = picked {
             self.browse.selected = index;
+            self.browse.glide.glide_to(index as f32);
         }
 
         if games.len() > 1 {
-            let mut scroll = self.browse.scroll_pos;
+            let mut scroll = self.browse.glide.pos.clamp(0.0, last as f32);
+            let before = scroll;
             screens::drag_horizontal_scrollbar(
                 canvas,
                 "browse:scrollbar",
@@ -207,15 +197,15 @@ impl App {
                 &mut scroll,
                 &mut self.scroll_drag,
             );
-            self.browse.scroll_pos = scroll;
-            let new_selected = scroll
-                .round()
-                .clamp(0.0, games.len().saturating_sub(1) as f32)
-                as usize;
-            if new_selected != self.browse.selected {
-                self.browse.selected = new_selected;
-                canvas.focus.set(format!("browse:card:{}", new_selected));
-                canvas.sfx.push(Sfx::Navigate);
+            let dragging = self
+                .scroll_drag
+                .as_ref()
+                .is_some_and(|drag| drag.id == "browse:scrollbar");
+            if dragging {
+                // Follow the thumb exactly; it settles on a card when let go.
+                self.browse.glide.jump(scroll);
+            } else if scroll != before {
+                self.browse.glide.glide_to(scroll.round());
             }
         }
 
@@ -255,9 +245,9 @@ impl App {
         }
 
         let play = Rect::from_min_size(Pos2::new(100.0, 900.0), Vec2::new(232.0, 80.0));
-        let favorite = Rect::from_min_size(Pos2::new(344.0, 900.0), Vec2::new(220.0, 80.0));
+        let favorite = Rect::from_min_size(Pos2::new(356.0, 900.0), Vec2::new(220.0, 80.0));
         if screens::button(canvas, "browse:play", play, "Play", ButtonKind::Play, true) {
-            self.open_launch(game.name.clone(), game.root_place_id, Screen::Browse);
+            self.open_launch(crate::app::LaunchTarget::game(game), Screen::Browse);
             return;
         }
         if screens::button(
@@ -299,7 +289,7 @@ impl App {
             next.display_name.clone()
         };
         self.browse.selected = 0;
-        self.browse.scroll_pos = 0.0;
+        self.browse.glide.jump(0.0);
         self.ensure_sort_content(&next.sort_id);
     }
 
@@ -322,32 +312,22 @@ impl App {
     }
 }
 
-fn card_rect(index: usize, selected: usize) -> Rect {
-    let (x, size) = if index == selected {
-        (ROW_X, SELECTED_SIZE)
-    } else if index < selected {
-        (
-            ROW_X - (selected - index) as f32 * (CARD_SIZE + CARD_GAP),
-            CARD_SIZE,
-        )
+/// Card placement for a card `offset` slots from the carousel position. The
+/// card at offset 0 is the large selected one; between whole offsets the size
+/// and position blend, so the row can sit anywhere while it moves.
+fn card_rect(offset: f32) -> Rect {
+    let step = CARD_SIZE + CARD_GAP;
+    let after_selected = ROW_X + SELECTED_SIZE + CARD_GAP;
+    let x = if offset < 0.0 {
+        ROW_X + offset * step
+    } else if offset < 1.0 {
+        ROW_X + offset * (after_selected - ROW_X)
     } else {
-        (
-            ROW_X
-                + SELECTED_SIZE
-                + CARD_GAP
-                + (index - selected - 1) as f32 * (CARD_SIZE + CARD_GAP),
-            CARD_SIZE,
-        )
+        after_selected + (offset - 1.0) * step
     };
+    let grow = 1.0 - offset.abs().min(1.0);
+    let size = CARD_SIZE + (SELECTED_SIZE - CARD_SIZE) * grow;
     Rect::from_min_size(Pos2::new(x, ROW_Y), Vec2::splat(size))
-}
-
-fn lerp_rect(from: Rect, to: Rect, t: f32) -> Rect {
-    let lerp = |a: f32, b: f32| a + (b - a) * t;
-    Rect::from_min_max(
-        Pos2::new(lerp(from.min.x, to.min.x), lerp(from.min.y, to.min.y)),
-        Pos2::new(lerp(from.max.x, to.max.x), lerp(from.max.y, to.max.y)),
-    )
 }
 
 fn draw_card_image(

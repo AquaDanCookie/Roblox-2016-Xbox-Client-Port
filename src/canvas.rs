@@ -9,6 +9,19 @@ use crate::audio::Sfx;
 use crate::focus::{FocusItem, FocusState};
 use crate::theme;
 
+/// Width of the white selection band, in canvas pixels.
+pub const FOCUS_BAND: f32 = 6.0;
+/// Air between a control and an outline drawn around it.
+const AROUND_GAP: f32 = 4.0;
+/// How far the blue glow reaches on each side of the band.
+const FOCUS_GLOW: f32 = 6.0;
+/// Space the ring needs inside a control so it never covers the content:
+/// the band, the inner glow and a little air.
+pub const FOCUS_INSET: f32 = FOCUS_BAND + 6.0 + 6.0;
+/// The pointer must move this far outside a control before its hover
+/// outline drops, so tiny moves along an edge do not make it flicker.
+const HOVER_RELEASE: f32 = 14.0;
+
 pub struct Canvas<'a> {
     pub ui: &'a mut Ui,
     pub painter: Painter,
@@ -104,8 +117,20 @@ impl<'a> Canvas<'a> {
                     .registry
                     .iter()
                     .any(|item| item.enabled && self.screen_rect(item.rect).contains(pointer));
-                if !over_control {
+                // Keep the focused control while the pointer is still on or
+                // near its outline, so moving along an edge cannot blink it.
+                let near_focused = self.focus.current.as_deref().is_some_and(|id| {
+                    self.registry.iter().any(|item| {
+                        item.id == id
+                            && self
+                                .screen_rect(item.rect)
+                                .expand(HOVER_RELEASE * self.scale)
+                                .contains(pointer)
+                    })
+                });
+                if !over_control && !near_focused {
                     self.focus.clear();
+                    self.focus.pointer_hold = None;
                 }
             } else {
                 self.focus.clear();
@@ -314,27 +339,66 @@ impl<'a> Canvas<'a> {
             .circle_stroke(self.pos(center.x, center.y), radius * self.scale, stroke);
     }
 
-    pub fn focus_ring(&self, rect: Rect, radius: u8) {
+    /// The selection outline for buttons, links and other small controls:
+    /// drawn around the control with a little air, so the band and its inner
+    /// glow never sit on the label. Picture tiles use [`Self::focus_ring`],
+    /// which lies on the tile edge like the 2016 shell.
+    pub fn focus_ring_around(&self, rect: Rect) {
+        self.focus_ring(rect.expand(FOCUS_BAND + AROUND_GAP), 0);
+    }
+
+    pub fn focus_ring(&self, rect: Rect, _radius: u8) {
+        // Measured from 1080p captures of the 2016 shell: a 6 px white band
+        // on the inside of the tile edge, with a blue glow fading over 6 px
+        // both outward and inward from it. Edges are snapped to whole screen
+        // pixels so the band is equally thick on every side at any window
+        // size, and the glow is a smooth gradient rather than stacked lines.
+        let pixels = self.ui.ctx().pixels_per_point();
+        let snap = |value: f32| (value * pixels).round() / pixels;
+        let thickness =
+            |canvas_px: f32| (canvas_px * self.scale * pixels).round().max(1.0) / pixels;
         let screen = self.screen_rect(rect);
-        // The 2016 selection treatment is a thick white rule with a soft
-        // cyan halo just outside it.
-        for (expand, width, alpha) in [(1.2, 2.0, 70u8), (2.8, 2.5, 38), (4.6, 3.0, 18)] {
-            self.painter.rect_stroke(
-                screen.expand(expand * self.scale),
-                self.corner(radius),
-                Stroke::new(
-                    width * self.scale,
-                    Color32::from_rgba_unmultiplied(122, 207, 241, alpha),
-                ),
-                StrokeKind::Middle,
+        let outer = Rect::from_min_max(
+            Pos2::new(snap(screen.min.x), snap(screen.min.y)),
+            Pos2::new(snap(screen.max.x), snap(screen.max.y)),
+        );
+        let band = thickness(FOCUS_BAND);
+        let glow = thickness(FOCUS_GLOW);
+        let half = glow * 0.5;
+        let blue = |alpha: f32| {
+            Color32::from_rgba_unmultiplied(44, 132, 186, (alpha * 255.0).round() as u8)
+        };
+        let mut mesh = egui::Mesh::default();
+        // Two segments approximate the measured falloff (0.83, 0.65, 0.45,
+        // 0.30, 0.14, 0.07 per pixel away from the band).
+        ring_mesh(&mut mesh, outer.expand(half), outer, blue(0.36), blue(0.84));
+        ring_mesh(
+            &mut mesh,
+            outer.expand(glow),
+            outer.expand(half),
+            blue(0.0),
+            blue(0.36),
+        );
+        let inside = outer.shrink(band);
+        if inside.width() > 2.0 * glow && inside.height() > 2.0 * glow {
+            ring_mesh(
+                &mut mesh,
+                inside,
+                inside.shrink(half),
+                blue(0.84),
+                blue(0.36),
+            );
+            ring_mesh(
+                &mut mesh,
+                inside.shrink(half),
+                inside.shrink(glow),
+                blue(0.36),
+                blue(0.0),
             );
         }
-        self.painter.rect_stroke(
-            screen,
-            self.corner(radius),
-            Stroke::new(4.0 * self.scale, Color32::WHITE),
-            StrokeKind::Inside,
-        );
+        let white = Color32::from_rgb(247, 249, 247);
+        ring_mesh(&mut mesh, outer, inside, white, white);
+        self.painter.add(egui::Shape::mesh(mesh));
     }
 
     pub fn focusable(&mut self, id: impl Into<String>, rect: Rect, sense: Sense) -> FocusResponse {
@@ -380,13 +444,29 @@ impl<'a> Canvas<'a> {
             self.sfx.push(Sfx::Select);
         }
         let hovered = response.hovered();
+        if hovered && self.input_enabled && self.hover_enabled {
+            self.focus.pointer_hold = Some(id.clone());
+        } else if self.focus.pointer_hold.as_deref() == Some(id.as_str()) {
+            let near = self
+                .ui
+                .input(|input| input.pointer.latest_pos())
+                .is_some_and(|pointer| {
+                    self.screen_rect(rect)
+                        .expand(HOVER_RELEASE * self.scale)
+                        .contains(pointer)
+                });
+            if !near {
+                self.focus.pointer_hold = None;
+            }
+        }
+        let held = self.focus.pointer_hold.as_deref() == Some(id.as_str());
         self.registry.push(FocusItem { id, rect, enabled });
         FocusResponse {
             activated,
             // Programmatic focus (for example, the initial focus set when a
             // screen opens) must not draw a ring until the user actually
             // hovers it or navigates with the keyboard/gamepad.
-            focused: focused && (self.focus_visible || hovered),
+            focused: focused && (self.focus_visible || hovered || held),
             hovered,
         }
     }
@@ -467,5 +547,39 @@ impl<'a> Canvas<'a> {
 
     pub fn corner(&self, radius: u8) -> CornerRadius {
         CornerRadius::same((radius as f32 * self.scale).round() as u8)
+    }
+}
+
+/// Adds the band between `outer` and `inner` (one rectangle inside the
+/// other) as four quads, coloured `outer_color` on the outer edge and
+/// `inner_color` on the inner edge.
+fn ring_mesh(
+    mesh: &mut egui::Mesh,
+    outer: Rect,
+    inner: Rect,
+    outer_color: Color32,
+    inner_color: Color32,
+) {
+    let outer_points = [
+        outer.left_top(),
+        outer.right_top(),
+        outer.right_bottom(),
+        outer.left_bottom(),
+    ];
+    let inner_points = [
+        inner.left_top(),
+        inner.right_top(),
+        inner.right_bottom(),
+        inner.left_bottom(),
+    ];
+    for side in 0..4 {
+        let next = (side + 1) % 4;
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(outer_points[side], outer_color);
+        mesh.colored_vertex(outer_points[next], outer_color);
+        mesh.colored_vertex(inner_points[next], inner_color);
+        mesh.colored_vertex(inner_points[side], inner_color);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
     }
 }

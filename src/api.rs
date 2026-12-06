@@ -75,10 +75,13 @@ pub enum ApiEvent {
         universe_id: u64,
         result: Result<DetailsBundle, ApiError>,
     },
-    #[allow(dead_code)]
-    PlaceResolved {
+    PlaceGame {
         place_id: u64,
-        result: Result<u64, ApiError>,
+        result: Result<GameSummary, ApiError>,
+    },
+    RecentlyPlayed {
+        user_id: u64,
+        result: Result<Vec<GameSummary>, ApiError>,
     },
     Authenticated {
         token: String,
@@ -243,13 +246,27 @@ impl Api {
         });
     }
 
-    /// Phase 3: resolve a place ID when only the place is known.
-    #[allow(dead_code)]
-    pub fn resolve_place(&self, place_id: u64, tx: std::sync::mpsc::Sender<ApiEvent>) {
+    /// Looks up the experience behind a place ID, for joins where only the
+    /// place is known (a friend's server).
+    pub fn resolve_place_game(&self, place_id: u64, tx: std::sync::mpsc::Sender<ApiEvent>) {
         let client = self.client.clone();
         self.spawn(async move {
-            let result = fetch_place_universe(&client, place_id).await;
-            let _ = tx.send(ApiEvent::PlaceResolved { place_id, result });
+            let result = fetch_place_game(&client, place_id).await;
+            let _ = tx.send(ApiEvent::PlaceGame { place_id, result });
+        });
+    }
+
+    pub fn load_recently_played(
+        &self,
+        token: String,
+        user_id: u64,
+        tx: std::sync::mpsc::Sender<ApiEvent>,
+    ) {
+        let client = self.client.clone();
+        let session = self.session_id.to_string();
+        self.spawn(async move {
+            let result = fetch_recently_played(&client, &token, &session).await;
+            let _ = tx.send(ApiEvent::RecentlyPlayed { user_id, result });
         });
     }
 
@@ -905,7 +922,6 @@ async fn fetch_asset_thumbnails(
         .collect())
 }
 
-#[allow(dead_code)]
 async fn fetch_place_universe(client: &Client, place_id: u64) -> Result<u64, ApiError> {
     let response: PlaceUniverseResponse = get_json(
         client,
@@ -917,6 +933,154 @@ async fn fetch_place_universe(client: &Client, place_id: u64) -> Result<u64, Api
         return Err(ApiError::Empty(format!("no universe for place {place_id}")));
     }
     Ok(response.universe_id)
+}
+
+async fn fetch_place_game(client: &Client, place_id: u64) -> Result<GameSummary, ApiError> {
+    let universe_id = fetch_place_universe(client, place_id).await?;
+    fetch_game_summaries(client, &[universe_id])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| ApiError::Empty(format!("no game details for universe {universe_id}")))
+}
+
+async fn fetch_game_summaries(
+    client: &Client,
+    universe_ids: &[u64],
+) -> Result<Vec<GameSummary>, ApiError> {
+    let mut games = Vec::new();
+    for chunk in universe_ids.chunks(50) {
+        let ids = chunk
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let response: GamesResponse = get_json(
+            client,
+            "https://games.roblox.com/v1/games",
+            &[("universeIds", ids)],
+        )
+        .await?;
+        games.extend(response.data.into_iter().map(|details| GameSummary {
+            universe_id: details.id,
+            root_place_id: details.root_place_id,
+            name: details.name,
+            player_count: details.playing,
+            up_votes: 0,
+            down_votes: 0,
+            is_sponsored: false,
+            creator_name: details.creator.name,
+            genre_l1: String::new(),
+            content_type: "Game".to_owned(),
+        }));
+    }
+    Ok(games)
+}
+
+/// Topic ID of the "Continue" row on the Roblox home page.
+const CONTINUE_TOPIC_ID: u64 = 100000003;
+
+/// The account's "Continue" row from the Roblox home page recommendations.
+async fn fetch_recently_played(
+    client: &Client,
+    token: &str,
+    session: &str,
+) -> Result<Vec<GameSummary>, ApiError> {
+    let value: serde_json::Value = post_json_cookie_csrf(
+        client,
+        "https://apis.roblox.com/discovery-api/omni-recommendation",
+        token,
+        &serde_json::json!({
+            "pageType": "Home",
+            "sessionId": session,
+            "supportedTreatmentTypes": ["SortlessGrid"],
+        }),
+    )
+    .await?;
+    let (ids, mut games) = parse_continue_sort(&value);
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let missing: Vec<u64> = ids
+        .iter()
+        .copied()
+        .filter(|id| !games.contains_key(id))
+        .collect();
+    if !missing.is_empty() {
+        match fetch_game_summaries(client, &missing).await {
+            Ok(found) => {
+                games.extend(found.into_iter().map(|game| (game.universe_id, game)));
+            }
+            Err(error) => log::warn!(
+                "Could not load names for recently played games: {}",
+                error.detail()
+            ),
+        }
+    }
+    Ok(ids
+        .into_iter()
+        .filter_map(|id| games.remove(&id))
+        .filter(GameSummary::is_game)
+        .collect())
+}
+
+/// Returns the universe IDs of the Continue row in display order, plus any
+/// game metadata the response already carried.
+fn parse_continue_sort(value: &serde_json::Value) -> (Vec<u64>, HashMap<u64, GameSummary>) {
+    let as_u64 = |value: &serde_json::Value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+    };
+    let sorts = value
+        .get("sorts")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let sort = sorts.iter().find(|sort| {
+        sort.get("topicId").and_then(as_u64) == Some(CONTINUE_TOPIC_ID)
+            || sort
+                .get("topic")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|topic| topic.eq_ignore_ascii_case("continue"))
+    });
+    let mut ids = Vec::new();
+    if let Some(list) = sort
+        .and_then(|sort| sort.get("recommendationList"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for entry in list {
+            let is_game = entry
+                .get("contentType")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|kind| kind.eq_ignore_ascii_case("game"));
+            if let Some(id) = entry.get("contentId").and_then(as_u64)
+                && is_game
+                && id > 0
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+    }
+
+    let mut games = HashMap::new();
+    if let Some(metadata) = value
+        .get("contentMetadata")
+        .and_then(|metadata| metadata.get("Game"))
+        .and_then(serde_json::Value::as_object)
+    {
+        for id in &ids {
+            if let Some(entry) = metadata.get(&id.to_string())
+                && let Ok(game) = serde_json::from_value::<GameSummary>(entry.clone())
+                && game.root_place_id > 0
+            {
+                games.insert(*id, game);
+            }
+        }
+    }
+    (ids, games)
 }
 
 async fn fetch_account(client: &Client, token: &str) -> Result<AuthenticatedUser, ApiError> {
@@ -942,29 +1106,34 @@ async fn fetch_friends(
     )
     .await?;
     let mut friends = response.data;
-    if !friends.is_empty() {
-        let ids: Vec<u64> = friends.iter().take(100).map(|friend| friend.id).collect();
+    let ids: Vec<u64> = friends.iter().map(|friend| friend.id).collect();
+    let mut profiles: HashMap<u64, AuthenticatedUser> = HashMap::new();
+    for chunk in ids.chunks(100) {
         let body = serde_json::json!({
-            "userIds": ids,
+            "userIds": chunk,
             "excludeBannedUsers": true,
         });
         match post_json_public::<UsersResponse>(client, "https://users.roblox.com/v1/users", &body)
             .await
         {
-            Ok(profiles) => {
-                let profiles: HashMap<u64, AuthenticatedUser> = profiles
-                    .data
-                    .into_iter()
-                    .map(|profile| (profile.id, profile))
-                    .collect();
-                for friend in &mut friends {
-                    if let Some(profile) = profiles.get(&friend.id) {
-                        friend.name = profile.name.clone();
-                        friend.display_name = profile.display_name.clone();
-                    }
-                }
+            Ok(response) => {
+                profiles.extend(
+                    response
+                        .data
+                        .into_iter()
+                        .map(|profile| (profile.id, profile)),
+                );
             }
-            Err(error) => log::warn!("Could not resolve friend names: {}", error.user_message()),
+            Err(error) => {
+                log::warn!("Could not resolve friend names: {}", error.user_message());
+                break;
+            }
+        }
+    }
+    for friend in &mut friends {
+        if let Some(profile) = profiles.get(&friend.id) {
+            friend.name = profile.name.clone();
+            friend.display_name = profile.display_name.clone();
         }
     }
     Ok(friends)
@@ -975,25 +1144,29 @@ async fn fetch_presence(
     token: &str,
     friend_ids: &[u64],
 ) -> Result<HashMap<u64, Presence>, ApiError> {
-    let body = serde_json::json!({ "userIds": friend_ids });
-    let response: PresenceResponse = post_json_cookie(
-        client,
-        "https://presence.roblox.com/v1/presence/users",
-        token,
-        &body,
-    )
-    .await?;
     let mut map = HashMap::new();
-    for entry in response.entries {
-        map.insert(
-            entry.user_id,
-            Presence {
-                presence_type: entry.presence_type.unwrap_or(0),
-                last_location: entry.last_location.unwrap_or_default(),
-                place_id: entry.place_id.unwrap_or(0),
-                universe_id: entry.universe_id.unwrap_or(0),
-            },
-        );
+    // The presence endpoint rejects large batches, so ask 50 users at a time.
+    for chunk in friend_ids.chunks(50) {
+        let body = serde_json::json!({ "userIds": chunk });
+        let response: PresenceResponse = post_json_cookie(
+            client,
+            "https://presence.roblox.com/v1/presence/users",
+            token,
+            &body,
+        )
+        .await?;
+        for entry in response.entries {
+            map.insert(
+                entry.user_id,
+                Presence {
+                    presence_type: entry.presence_type.unwrap_or(0),
+                    last_location: entry.last_location.unwrap_or_default(),
+                    place_id: entry.place_id.unwrap_or(0),
+                    universe_id: entry.universe_id.unwrap_or(0),
+                    game_id: entry.game_id.filter(|id| !id.is_empty()),
+                },
+            );
+        }
     }
     Ok(map)
 }
@@ -1013,40 +1186,47 @@ async fn fetch_user_headshots(
     client: &Client,
     ids: &[u64],
 ) -> Result<HashMap<u64, String>, ApiError> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
+    let mut result = HashMap::new();
+    // The thumbnails API caps each batch at 100 users.
+    for chunk in ids.chunks(100) {
+        let id_list = chunk
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let response: AssetThumbnailsResponse = get_json(
+            client,
+            "https://thumbnails.roblox.com/v1/users/avatar-headshot",
+            &[
+                ("userIds", id_list),
+                ("size", "420x420".to_owned()),
+                ("format", "Png".to_owned()),
+                ("isCircular", "false".to_owned()),
+                (
+                    "v",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .to_string(),
+                ),
+            ],
+        )
+        .await?;
+        result.extend(
+            response
+                .data
+                .into_iter()
+                .filter_map(|thumb: AssetThumbnail| {
+                    if thumb.state == "Completed" {
+                        thumb.image_url.map(|url| (thumb.target_id, url))
+                    } else {
+                        None
+                    }
+                }),
+        );
     }
-    let id_list = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-    let response: AssetThumbnailsResponse = get_json(
-        client,
-        "https://thumbnails.roblox.com/v1/users/avatar-headshot",
-        &[
-            ("userIds", id_list),
-            ("size", "420x420".to_owned()),
-            ("format", "Png".to_owned()),
-            ("isCircular", "false".to_owned()),
-            (
-                "v",
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .to_string(),
-            ),
-        ],
-    )
-    .await?;
-    Ok(response
-        .data
-        .into_iter()
-        .filter_map(|thumb: AssetThumbnail| {
-            if thumb.state == "Completed" {
-                thumb.image_url.map(|url| (thumb.target_id, url))
-            } else {
-                None
-            }
-        })
-        .collect())
+    Ok(result)
 }
 
 async fn fetch_user_avatar(client: &Client, user_id: u64) -> Result<String, ApiError> {
@@ -1476,17 +1656,23 @@ async fn post_scales(
 }
 
 async fn fetch_favorites(client: &Client, user_id: u64) -> Result<Vec<GameSummary>, ApiError> {
-    let response: FavoritesResponse = get_json(
-        client,
-        &format!("https://games.roblox.com/v2/users/{user_id}/favorite/games"),
-        &[("limit", "50".to_owned()), ("sortOrder", "Desc".to_owned())],
-    )
-    .await?;
-    Ok(response
-        .data
-        .into_iter()
-        .filter_map(favorite_to_summary)
-        .collect())
+    let url = format!("https://games.roblox.com/v2/users/{user_id}/favorite/games");
+    let mut games = Vec::new();
+    let mut cursor = String::new();
+    // Page through up to 200 favorites; one page is 50.
+    for _ in 0..4 {
+        let mut query = vec![("limit", "50".to_owned()), ("sortOrder", "Desc".to_owned())];
+        if !cursor.is_empty() {
+            query.push(("cursor", cursor.clone()));
+        }
+        let response: FavoritesResponse = get_json(client, &url, &query).await?;
+        games.extend(response.data.into_iter().filter_map(favorite_to_summary));
+        match response.next_page_cursor.filter(|next| !next.is_empty()) {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    Ok(games)
 }
 
 async fn fetch_favorite_status(
@@ -1861,6 +2047,61 @@ async fn post_json_cookie<T: DeserializeOwned>(
     post_json_inner(client, url, Some(token), body).await
 }
 
+/// Cookie-authenticated POST that follows Roblox's CSRF handshake: the first
+/// request is answered with 403 and an X-CSRF-TOKEN header to repeat it with.
+async fn post_json_cookie_csrf<T: DeserializeOwned>(
+    client: &Client,
+    url: &str,
+    token: &str,
+    body: &serde_json::Value,
+) -> Result<T, ApiError> {
+    let mut csrf: Option<String> = None;
+    for _ in 0..2 {
+        let mut request = client
+            .post(url)
+            .header("Accept", "application/json")
+            .header("Cookie", format!(".ROBLOSECURITY={token}"))
+            .json(body);
+        if let Some(csrf) = &csrf {
+            request = request.header("X-CSRF-TOKEN", csrf);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::FORBIDDEN
+            && csrf.is_none()
+            && let Some(value) = response
+                .headers()
+                .get("x-csrf-token")
+                .and_then(|value| value.to_str().ok())
+        {
+            csrf = Some(value.to_owned());
+            continue;
+        }
+        if !status.is_success() {
+            let detail = response
+                .text()
+                .await
+                .unwrap_or_default()
+                .replace(['\n', '\r'], " ");
+            return Err(ApiError::Http {
+                status: status.as_u16(),
+                detail: detail.chars().take(160).collect(),
+            });
+        }
+        return response
+            .json::<T>()
+            .await
+            .map_err(|error| ApiError::Decode(format!("{url}: {error}")));
+    }
+    Err(ApiError::Http {
+        status: 403,
+        detail: "CSRF token was rejected".to_owned(),
+    })
+}
+
 async fn post_json_public<T: DeserializeOwned>(
     client: &Client,
     url: &str,
@@ -1914,5 +2155,51 @@ pub fn load_state_from_result<T>(result: Result<T, ApiError>) -> Load<T> {
             log::warn!("API error: {}", error.detail());
             Load::Failed(error.user_message())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continue_row_is_found_by_topic_id() {
+        let value = serde_json::json!({
+            "sorts": [
+                {
+                    "topic": "Recommended For You",
+                    "topicId": 100000000,
+                    "recommendationList": [{ "contentType": "Game", "contentId": 9 }]
+                },
+                {
+                    "topic": "Continue",
+                    "topicId": 100000003,
+                    "recommendationList": [
+                        { "contentType": "Game", "contentId": 111 },
+                        { "contentType": "Game", "contentId": "222" },
+                        { "contentType": "Game", "contentId": 111 }
+                    ]
+                }
+            ],
+            "contentMetadata": {
+                "Game": {
+                    "111": { "universeId": 111, "rootPlaceId": 1110, "name": "First" }
+                }
+            }
+        });
+        let (ids, games) = parse_continue_sort(&value);
+        assert_eq!(ids, vec![111, 222]);
+        assert_eq!(
+            games.get(&111).map(|game| game.name.as_str()),
+            Some("First")
+        );
+        assert!(!games.contains_key(&222));
+    }
+
+    #[test]
+    fn missing_continue_row_is_empty() {
+        let (ids, games) = parse_continue_sort(&serde_json::json!({ "sorts": [] }));
+        assert!(ids.is_empty());
+        assert!(games.is_empty());
     }
 }

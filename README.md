@@ -32,12 +32,14 @@ This is an unofficial fan project. It is not affiliated with, endorsed by, or su
 
 | Area | What it does |
 |---|---|
-| Shell | Title, sign-in, Home, Games, Search, Details, Favorites, Profile, Friends, Chat, Avatar, and Settings screens |
+| Shell | Title, sign-in, Home, Games, Search, Details, Favorites, Recently Played, Profile, Friends, Chat, Avatar, and Settings screens |
 | Catalog | Live sorts, search, place details, media, votes, favorites, and square game tiles in the 2016 layout |
+| Recently Played | Your account's Continue row from Roblox, plus every game joined through the shell, with "Played 2 hours ago" captions |
 | Account | WebKitGTK login window, read-only Sober session import, Secret Service storage, guest browsing, and sign-out |
-| Launch | Verified `roblox://` handoff to Sober, join confirmation from Sober's log, and honest crash and timeout states |
-| Social | Friends and presence, friend profiles, Add Friends, and Roblox platform chat |
-| Avatar | Inventory categories, platform outfits, and a full-body avatar render |
+| Launch | Verified `roblox://` handoff to Sober, join confirmation from Sober's log, honest crash and timeout states, and a return to the shell when you leave the game |
+| In-game look | Classic arrow cursor and the 2016 Source Sans font in Roblox's own menus, chat and leaderboard, through Sober's asset overlay. Optional console menus |
+| Social | Friends and presence (refreshed every minute), friend profiles, joining a friend's exact server when Roblox shares it, Add Friends, and Roblox platform chat |
+| Avatar | Scrolling inventory categories, packages, platform outfits, build and skin colour controls for mouse or D-pad, and a full-body avatar render |
 | Media | Bundled 2016 background video, menu music, and UI sounds, with user overrides and a generated fallback scene |
 | Input | Keyboard, mouse, and gamepad support through `gilrs` |
 | Operations | Single-instance lock, persistent app log, and a no-root install and uninstall |
@@ -95,15 +97,15 @@ During development, `cargo run --release` starts the same build.
 gtk-launch roblox-2016-xbox
 ```
 
-The script writes the binary to `~/.local/bin`, the desktop entry to `~/.local/share/applications`, and the icon at several hicolor sizes. It also copies the bundled `assets/` media to `~/.local/share/roblox-2016-xbox/` so the installed launcher uses it. Existing media files are not overwritten. It refreshes the desktop and icon caches when those tools are available.
+The script writes the binary to `~/.local/bin`, the desktop entry to `~/.local/share/applications`, and the icon at several hicolor sizes. It also copies the bundled `assets/` media to `~/.local/share/roblox-2016-xbox/bundled/` so the installed launcher uses it, replacing the copy from any earlier install. Your own music, sounds and background video in the folders next to it are left alone. It refreshes the desktop and icon caches when those tools are available.
 
-To remove the app but keep user data, music, and background videos:
+`uninstall.sh` also removes the files the app placed in Sober's asset overlay. To remove the app but keep your session, play history, music, and background videos:
 
 ```bash
 ./uninstall.sh
 ```
 
-To remove the app and its local data:
+To also sign out and remove all local data:
 
 ```bash
 ./uninstall.sh --purge
@@ -113,9 +115,9 @@ To remove the app and its local data:
 
 1. Start the app and press any key, click, or controller button on the title screen.
 2. Sign in through the Roblox login window, import an existing Sober session, or continue as a guest.
-3. Browse Home, Games, or Search, then select an experience to open its details.
+3. Browse Home, Games, or Search, then select an experience to open its details. RECENT, next to FAVORITES on the Games screen, lists the games you played lately.
 4. Press Play. The app hands the place ID to Sober and shows Joined only after Sober's log confirms the join.
-5. Settings contains Account, Audio, Video, Controls, and Diagnostics tabs.
+5. Settings contains Account, Audio, Video, In-Game, Controls, and Diagnostics tabs.
 
 The Xbox button prompts used by the original client are hidden in this build. The `...` buttons on Home and Games open the 2016-style sliding category browser.
 
@@ -135,17 +137,34 @@ Session tokens are stored in the system Secret Service. If the Secret Service is
 | Mute | M | |
 | Screenshot | F12 | View |
 
+## In-game look
+
+Settings > In-Game changes how Roblox itself looks while you play. Everything there goes through Sober's documented [asset overlay](https://vinegarhq.org/Sober/Configuration/TipsAndTricks.html#asset-overlay) and `config.json`. Nothing is injected into the game client.
+
+| Option | What it does |
+|---|---|
+| Classic arrow cursor | Draws the 2014-2021 Roblox arrow with smooth edges, so it stays clean at fractional display scales. Pick the black or the white arrow; the other colour shows over things you can click. "Use it in this menu too" replaces the system pointer in the shell with the same arrow |
+| 2016 font | Points the Builder Sans font family at the Source Sans Pro files that ship inside Roblox, so the Esc menu, chat, player list and leaderboard use the 2016 typeface. Games that pick Builder Sans for their own UI change too |
+| Use my own replacement files | Copies everything in `~/.local/share/roblox-2016-xbox/ingame/overlay/` into Sober's overlay. Use the same folder layout as the Roblox APK, for example `content/textures/Cursors/KeyboardMouse/ArrowCursor.png` |
+| Return to this shell when I leave a game | Sober's `close_on_leave`. Sober closes when you leave the game and the shell comes back to the screen you launched from |
+| Console (Xbox) in-game menus | Sober's `use_console_experience`. Games may treat you as a console player |
+| Larger in-game interface | Turns off Sober's `enable_hidpi`. Roblox has no size setting for the player list alone; on a scaled display this lets the screen enlarge the whole game image, interface included |
+
+Overlay changes apply the next time Sober starts. The shell records which overlay files it wrote. Files you put in the overlay yourself are backed up before being replaced and restored when the option is turned off. The first change to Sober's config keeps a copy at `config.json.roblox-2016-xbox.bak`.
+
+The leaderboard, player list and Esc menu layouts are Roblox CoreScripts compiled into the client binary. Sober's overlay cannot reach them, and changing them would mean modifying the running game client, which this project does not do.
+
 ## Menu video and music
 
-The release bundles the 2016 background video, menu theme, and UI sounds in `assets/`. When you run the binary from the extracted folder, it uses those files directly. `install.sh` also copies them to `~/.local/share/roblox-2016-xbox/` for the desktop launcher. The app checks `assets/` first, then the user data folder.
+The release bundles the 2016 background video, menu theme, and UI sounds in `assets/`. When you run the binary from the extracted folder, it uses those files directly. `install.sh` copies them to `~/.local/share/roblox-2016-xbox/bundled/` for the desktop launcher and refreshes that copy on every install. Files in the user folders below take priority over the bundled ones.
 
 | Asset | Bundled path | User override | Accepted formats |
 |---|---|---|---|
-| Background video | `assets/background/menu.mp4` | `~/.local/share/roblox-2016-xbox/background/menu.mp4` | `mp4`, `webm`, `mkv`, `mov`; also `background.mp4` or the first video in the folder |
+| Background video | `assets/background/menu_4k.webm` (then `menu.mp4`) | `~/.local/share/roblox-2016-xbox/background/menu.mp4` | `mp4`, `webm`, `mkv`, `mov`; also `background.mp4` or the first video in the folder |
 | Menu music | `assets/music/menu.mp3` | `~/.local/share/roblox-2016-xbox/music/menu.mp3` | `mp3`, `wav`, `flac` |
 | UI sounds | `assets/sounds/*.mp3` | `~/.local/share/roblox-2016-xbox/sounds/*.mp3` | `mp3`, `wav`, `flac` |
 
-Settings > Video and Settings > Audio have buttons to open the user folders and reload the files. If a file is missing, the title and menus use a generated foggy scene and no music. The video is decoded at 1920x1080 and 30 fps with `ffmpeg`. The music is decoded once and looped from memory, fades in over 1.5 seconds, fades out over 0.8 seconds during a launch, and mutes when another window takes focus.
+Settings > Video and Settings > Audio have buttons to open the user folders and reload the files. If a file is missing, the title and menus use a generated foggy scene and no music. The video is decoded with `ffmpeg`, on the GPU when available, at its own resolution (up to 1440p) and played at 30 fps on its own clock, so it keeps real time even when the window repaints slowly; it pauses while a game runs. The music is decoded once on a background thread and looped from memory. The bundled theme is three one-minute variations that open the same way, the first mastered louder, followed by the start of a fourth. The app detects that layout, matches the sections' levels in the quiet gaps between them and loops all three in order, jumping back where the cut-off fourth section would begin, so it sounds like the file's own section changes. A track that repeats one section loops that section at the point where both copies match sample for sample; a track without a repeat loops end to start with a short blend. Quiet tracks are raised to a common loudness (about -15 dBFS, with a soft limiter on peaks), and a gentle treble expander turns down tape-style hiss in quiet passages. Volume changes (fade in, fade out during a launch, the drop to 40% on a game's details page, and muting when another window takes focus) ramp inside the audio stream, so they stay smooth even when the window redraws slowly. Sound effects that were trimmed while still ringing get a short fade at the end.
 
 The bundled background is a recording of the 2016 scene, not the original real-time 3D scene. The generated fallback remains for reduced motion or missing files. If a bundled UI sound is missing, the app falls back to the generated sounds embedded in the binary. Settings > Audio has a toggle for UI sounds, and the app includes a reduced-motion option that disables the video.
 
@@ -159,6 +178,8 @@ src/
   auth.rs            session storage, Sober import, token validation
   login_helper.rs    isolated WebKitGTK login window
   launch.rs          Sober handoff and join confirmation
+  history.rs         local play history for Recently Played
+  ingame.rs          Sober asset overlay and config.json options
   audio.rs           menu music and UI sounds
   video_background.rs
   background.rs      generated fallback scene
@@ -187,12 +208,25 @@ packaging/           desktop entry and icons
 cargo test
 ```
 
-The unit tests cover launch URI construction, join marker matching, wrong-place rejection, crash detection, number formatting, and the in-memory audio loop.
+The unit tests cover launch URI construction, join marker matching, wrong-place rejection, crash detection, the Continue row parser, play history, the asset overlay backup and restore, Sober config editing, the classic cursor styles, number formatting, the in-memory audio loop, including loop-point detection and loudness on the bundled theme, the hiss filter, gain ramps and effect tail fades, and the scroller used by the Games columns and the category carousel.
+
+To check controller navigation without a controller, `--demo-keys` replays inputs and works with `--screenshot`:
+
+```bash
+./roblox-2016-xbox --screen avatar-build --demo-keys down,down,down,down,left,left --screenshot /tmp/build.png --wait 10
+```
+
+`--demo-pointer` does the same for the mouse, one step per frame: canvas points `x,y`, wheel notches `w:dx,dy`, trackpad swipes `t:dx,dy`, or `-` to wait a frame. Real mouse input is ignored while it runs. `--screen loading` shows the launch screen without starting Sober.
+
+```bash
+./roblox-2016-xbox --screen browse --demo-pointer "900,400;w:0,-1;-;-;w:0,-1" --screenshot /tmp/carousel.png --wait 8
+```
 
 ## Known limitations
 
 - The 2016 shell and its assets were not available during development, so the interface is a reconstruction from reference captures, not a decompilation or a C++ port. Layout and behavior are close, but not pixel-identical on every display.
 - Game execution depends on Sober. The shell does not render Roblox itself and does not implement the retired 2016 Xbox Live backend.
+- In-game, only the cursor, fonts and textures can be restyled. The leaderboard, player list and Esc menu keep Roblox's current layout.
 - The bundled 2016 video, menu theme, UI sound recordings, game thumbnails, and reference captures are copyrighted. They remain the property of their respective owners and are not covered by the project's source license. The fallback scene is generated, not the original 3D scene.
 - Gamepad support is implemented but has not been tested on physical hardware.
 - Voice chat, Xbox Live party features, purchases, trades, and the 3D avatar editor are not implemented.

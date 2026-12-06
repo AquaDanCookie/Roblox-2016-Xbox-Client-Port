@@ -2,7 +2,7 @@ use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 
 use crate::app::{App, SettingsTab};
 use crate::audio::Sfx;
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, FOCUS_INSET};
 use crate::config::open_path;
 use crate::screens::{self, ButtonKind};
 use crate::theme;
@@ -49,7 +49,7 @@ impl App {
                 theme::TEXT_SECONDARY
             };
             canvas.text(
-                Pos2::new(rect.min.x + 16.0, rect.center().y),
+                Pos2::new(rect.min.x + 26.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 tab.label(),
                 24.0,
@@ -57,7 +57,7 @@ impl App {
                 false,
             );
             if response.focused {
-                canvas.focus_ring(rect, 0);
+                canvas.focus_ring_around(rect);
             }
             if response.activated {
                 self.settings.tab = *tab;
@@ -72,6 +72,7 @@ impl App {
             SettingsTab::Account => self.show_account(canvas, content),
             SettingsTab::Audio => self.show_audio(canvas, content),
             SettingsTab::Video => self.show_video(canvas, content),
+            SettingsTab::InGame => self.show_ingame(canvas, content),
             SettingsTab::Controls => self.show_controls(canvas, content),
             SettingsTab::Diagnostics => self.show_diagnostics(canvas, content),
         }
@@ -185,7 +186,7 @@ impl App {
         );
         match &texture {
             Some(texture) => canvas.image_cover(texture, head, egui::Color32::WHITE),
-            None => screens::skeleton_card(canvas, head),
+            None => screens::default_profile(canvas, head),
         }
         canvas.rect_stroke(
             head,
@@ -253,31 +254,36 @@ impl App {
 
     fn show_audio(&mut self, canvas: &mut Canvas, content: Rect) {
         heading(canvas, content, "Audio");
+        let x = content.min.x;
+        let width = content.width() - ROW_PAD;
 
-        if let Some(outcome) = slider(
+        let (outcome, mut y) = slider(
             canvas,
             "settings:master",
-            content.min.x,
-            content.min.y + 100.0,
+            x,
+            content.min.y + 62.0,
             "Master volume",
             self.config.master_volume,
             &mut self.settings.drag_slider,
-        ) {
+        );
+        if let Some(outcome) = outcome {
             self.config.master_volume = outcome.value;
             self.music.set_levels(&self.config);
             if outcome.finished {
                 self.config.save(&self.paths);
             }
         }
-        if let Some(outcome) = slider(
+        let (outcome, next) = slider(
             canvas,
             "settings:music",
-            content.min.x,
-            content.min.y + 200.0,
+            x,
+            y,
             "Music volume",
             self.config.music_volume,
             &mut self.settings.drag_slider,
-        ) {
+        );
+        y = next;
+        if let Some(outcome) = outcome {
             self.config.music_volume = outcome.value;
             self.music.set_levels(&self.config);
             if outcome.finished {
@@ -285,39 +291,51 @@ impl App {
             }
         }
 
-        if toggle(
+        let row = toggle(
             canvas,
             "settings:mute",
-            content.min.x,
-            content.min.y + 300.0,
+            x,
+            y,
+            width,
             "Mute all menu audio",
+            None,
             self.config.muted,
-        ) {
+        );
+        y = row.next;
+        if row.activated {
             self.config.muted = !self.config.muted;
             self.config.save(&self.paths);
             self.music.set_levels(&self.config);
         }
 
-        if toggle(
+        let row = toggle(
             canvas,
             "settings:focusmute",
-            content.min.x,
-            content.min.y + 370.0,
+            x,
+            y,
+            width,
             "Mute when the window loses focus",
+            None,
             self.config.mute_on_focus_loss,
-        ) {
+        );
+        y = row.next;
+        if row.activated {
             self.config.mute_on_focus_loss = !self.config.mute_on_focus_loss;
             self.config.save(&self.paths);
         }
 
-        if toggle(
+        let row = toggle(
             canvas,
             "settings:ui-sounds",
-            content.min.x,
-            content.min.y + 440.0,
+            x,
+            y,
+            width,
             "UI sounds",
+            None,
             self.config.ui_sounds,
-        ) {
+        );
+        y = row.next;
+        if row.activated {
             self.config.ui_sounds = !self.config.ui_sounds;
             self.config.save(&self.paths);
             self.toast_silent(if self.config.ui_sounds {
@@ -326,6 +344,7 @@ impl App {
                 "UI sounds off"
             });
         }
+        let info = y - ROW_PAD + 6.0;
 
         let sfx_status = if !self.config.ui_sounds {
             "UI sounds: off".to_owned()
@@ -335,7 +354,7 @@ impl App {
             "UI sounds: generated fallback".to_owned()
         };
         canvas.text(
-            Pos2::new(content.min.x, content.min.y + 500.0),
+            Pos2::new(content.min.x, info),
             Align2::LEFT_CENTER,
             sfx_status,
             15.0,
@@ -344,7 +363,7 @@ impl App {
         );
 
         canvas.text(
-            Pos2::new(content.min.x, content.min.y + 540.0),
+            Pos2::new(content.min.x, info + 30.0),
             Align2::LEFT_CENTER,
             format!("Menu music: {}", self.music.status_text()),
             18.0,
@@ -353,7 +372,7 @@ impl App {
         );
         if let Some(path) = self.music.path() {
             canvas.text(
-                Pos2::new(content.min.x, content.min.y + 570.0),
+                Pos2::new(content.min.x, info + 56.0),
                 Align2::LEFT_CENTER,
                 path.display().to_string(),
                 15.0,
@@ -362,7 +381,7 @@ impl App {
             );
         } else {
             canvas.text(
-                Pos2::new(content.min.x, content.min.y + 570.0),
+                Pos2::new(content.min.x, info + 56.0),
                 Align2::LEFT_CENTER,
                 format!(
                     "Add menu.mp3, menu.wav, or menu.flac to {}",
@@ -375,7 +394,7 @@ impl App {
         }
 
         canvas.text(
-            Pos2::new(content.min.x, content.min.y + 600.0),
+            Pos2::new(content.min.x, info + 80.0),
             Align2::LEFT_CENTER,
             "Menu music fades out while a game is launching and fades back in on return.",
             15.0,
@@ -385,7 +404,7 @@ impl App {
 
         let open_width = button_width(canvas, "Open music folder");
         let open = Rect::from_min_size(
-            Pos2::new(content.min.x, content.min.y + 620.0),
+            Pos2::new(content.min.x, info + 106.0),
             Vec2::new(open_width, 48.0),
         );
         if screens::button(
@@ -403,7 +422,7 @@ impl App {
         }
 
         let reload = Rect::from_min_size(
-            Pos2::new(open.max.x + 24.0, content.min.y + 620.0),
+            Pos2::new(open.max.x + 24.0, info + 106.0),
             Vec2::new(button_width(canvas, "Reload music"), 48.0),
         );
         if screens::button(
@@ -426,10 +445,14 @@ impl App {
             canvas,
             "settings:reduced-motion",
             content.min.x,
-            content.min.y + 100.0,
+            content.min.y + 70.0,
+            content.width() - ROW_PAD,
             "Reduced motion",
+            Some("Pauses the background video and keeps transitions short."),
             self.config.reduced_motion,
-        ) {
+        )
+        .activated
+        {
             self.config.reduced_motion = !self.config.reduced_motion;
             self.config.save(&self.paths);
             if self.config.reduced_motion {
@@ -525,6 +548,252 @@ impl App {
             theme::TEXT_MUTED,
             false,
         );
+    }
+
+    fn show_ingame(&mut self, canvas: &mut Canvas, content: Rect) {
+        heading(canvas, content, "In-Game");
+        let left = content.min.x;
+        let right = content.min.x + 620.0;
+        let column = 540.0;
+        let top = content.min.y;
+
+        if !self.ingame.sober_ready() {
+            canvas.text(
+                Pos2::new(left + 180.0, top),
+                Align2::LEFT_CENTER,
+                "Open Sober once so it can create its folders, then come back here.",
+                18.0,
+                theme::NEGATIVE,
+                false,
+            );
+        }
+
+        subheading(canvas, left, top + 56.0, "Classic look");
+        let mut overlay_changed = false;
+        let row = toggle(
+            canvas,
+            "settings:classic-cursor",
+            left,
+            top + 100.0,
+            column,
+            "Classic arrow cursor",
+            Some("The 2014-2021 Roblox arrow. It switches colour over things you can click."),
+            self.config.classic_cursor,
+        );
+        if row.activated {
+            self.config.classic_cursor = !self.config.classic_cursor;
+            overlay_changed = true;
+        }
+        let y = row.next;
+        let black = choice(
+            canvas,
+            "settings:cursor-black",
+            left + 44.0,
+            y,
+            "Black arrow",
+            !self.config.classic_cursor_white,
+        );
+        let white = choice(
+            canvas,
+            "settings:cursor-white",
+            left + 290.0,
+            y,
+            "White arrow",
+            self.config.classic_cursor_white,
+        );
+        if black.activated || white.activated {
+            self.config.classic_cursor_white = white.activated;
+            if !self.config.classic_cursor {
+                self.config.classic_cursor = true;
+            }
+            overlay_changed = true;
+        }
+        let row = toggle(
+            canvas,
+            "settings:shell-cursor",
+            left + 44.0,
+            black.next,
+            column - 44.0,
+            "Use it in this menu too",
+            None,
+            self.config.shell_classic_cursor,
+        );
+        if row.activated {
+            self.config.shell_classic_cursor = !self.config.shell_classic_cursor;
+            self.config.save(&self.paths);
+        }
+        let row = toggle(
+            canvas,
+            "settings:classic-font",
+            left,
+            row.next,
+            column,
+            "2016 menu font",
+            Some(
+                "Roblox's own menus, player list and chat bubbles use Source Sans like in 2016. Text that a game draws itself keeps its font.",
+            ),
+            self.config.classic_font,
+        );
+        if row.activated {
+            self.config.classic_font = !self.config.classic_font;
+            overlay_changed = true;
+        }
+        let user_dir = self.ingame.user_dir().to_path_buf();
+        let note = format!(
+            "{} file(s) in {}, laid out like the APK's assets folder.",
+            self.overlay_file_count,
+            user_dir.display()
+        );
+        let row = toggle(
+            canvas,
+            "settings:overlay-user",
+            left,
+            row.next,
+            column,
+            "Use my own replacement files",
+            Some(&note),
+            self.config.overlay_user_files,
+        );
+        if row.activated {
+            self.config.overlay_user_files = !self.config.overlay_user_files;
+            overlay_changed = true;
+        }
+
+        let buttons_y = row.next - ROW_PAD + 4.0;
+        let open = Rect::from_min_size(
+            Pos2::new(left, buttons_y),
+            Vec2::new(button_width(canvas, "Open my files"), 48.0),
+        );
+        if screens::button(
+            canvas,
+            "settings:open-overlay",
+            open,
+            "Open my files",
+            ButtonKind::Secondary,
+            true,
+        ) && let Err(error) = open_path(&user_dir)
+        {
+            self.toast(error);
+        }
+        let apply = Rect::from_min_size(
+            Pos2::new(open.max.x + 24.0, buttons_y),
+            Vec2::new(button_width(canvas, "Apply now"), 48.0),
+        );
+        if screens::button(
+            canvas,
+            "settings:apply-overlay",
+            apply,
+            "Apply now",
+            ButtonKind::Secondary,
+            self.ingame.sober_ready(),
+        ) {
+            overlay_changed = true;
+        }
+        if overlay_changed {
+            self.config.save(&self.paths);
+            self.apply_classic_overlay(true);
+        }
+
+        subheading(canvas, right, top + 56.0, "Sober");
+        match self.sober_settings.clone() {
+            Some(Ok(sober)) => {
+                let row = toggle(
+                    canvas,
+                    "settings:close-on-leave",
+                    right,
+                    top + 100.0,
+                    column,
+                    "Return to this shell when I leave a game",
+                    Some("Sober closes when you leave, and the menu comes back."),
+                    sober.close_on_leave,
+                );
+                if row.activated {
+                    let result = self.ingame.set_close_on_leave(!sober.close_on_leave);
+                    self.finish_sober_change(result);
+                }
+                let row = toggle(
+                    canvas,
+                    "settings:console-ui",
+                    right,
+                    row.next,
+                    column,
+                    "Console (Xbox) in-game menus",
+                    Some(
+                        "Uses the controller layout for Roblox's menus, chat and player list. Games may treat you as a console player.",
+                    ),
+                    sober.console_ui,
+                );
+                if row.activated {
+                    let result = self.ingame.set_console_ui(!sober.console_ui);
+                    self.finish_sober_change(result);
+                }
+                let row = toggle(
+                    canvas,
+                    "settings:larger-ui",
+                    right,
+                    row.next,
+                    column,
+                    "Larger in-game interface",
+                    Some(
+                        "Roblox has no size setting for the player list alone. This turns off Sober's HiDPI mode on a scaled display, so Roblox draws at the scaled size and the screen enlarges it: the whole interface, player list included, can get bigger and slightly softer.",
+                    ),
+                    !sober.hidpi,
+                );
+                if row.activated {
+                    let result = self.ingame.set_hidpi(!sober.hidpi);
+                    self.finish_sober_change(result);
+                }
+                description(
+                    canvas,
+                    right,
+                    row.next - ROW_PAD + 6.0,
+                    column,
+                    "Changes here edit Sober's config.json and keep a backup next to it. Restart Sober to see them.",
+                );
+            }
+            Some(Err(error)) => {
+                canvas.text(
+                    Pos2::new(right, top + 110.0),
+                    Align2::LEFT_CENTER,
+                    error,
+                    17.0,
+                    theme::NEGATIVE,
+                    false,
+                );
+            }
+            None => {
+                canvas.text(
+                    Pos2::new(right, top + 110.0),
+                    Align2::LEFT_CENTER,
+                    "Reading Sober's settings...",
+                    17.0,
+                    theme::TEXT_MUTED,
+                    false,
+                );
+            }
+        }
+
+        description(
+            canvas,
+            right,
+            content.max.y - 70.0,
+            column,
+            "The Esc menu, player list and chat are built into the Roblox app itself, so only their font and the cursor can change from here.",
+        );
+    }
+
+    fn finish_sober_change(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                self.refresh_sober_settings(true);
+                self.toast_silent(if self.game_running() {
+                    "Saved. Restart Sober to use it."
+                } else {
+                    "Saved to Sober's settings."
+                });
+            }
+            Err(error) => self.toast(error),
+        }
     }
 
     fn show_controls(&mut self, canvas: &mut Canvas, content: Rect) {
@@ -793,6 +1062,17 @@ fn button_width(canvas: &Canvas, label: &str) -> f32 {
     canvas.text_width(&label.to_uppercase(), 32.0, false) + 48.0
 }
 
+fn subheading(canvas: &Canvas, x: f32, y: f32, text: &str) {
+    canvas.text(
+        Pos2::new(x, y),
+        Align2::LEFT_CENTER,
+        text,
+        22.0,
+        theme::TEXT_PRIMARY,
+        false,
+    );
+}
+
 fn heading(canvas: &Canvas, content: Rect, text: &str) {
     canvas.text(
         Pos2::new(content.min.x, content.min.y),
@@ -809,6 +1089,39 @@ struct SliderOutcome {
     finished: bool,
 }
 
+/// Space between the selection outline and a row's content, so the band and
+/// its inner glow never sit on text.
+const ROW_PAD: f32 = FOCUS_INSET;
+/// Gap between one row's outline and the next row's.
+const ROW_GAP: f32 = 12.0;
+const SLIDER_TRACK: f32 = 520.0;
+const SLIDER_WIDTH: f32 = 600.0;
+
+/// Where the next row's content starts, given this row's outline.
+fn next_row(outline: Rect) -> f32 {
+    outline.max.y + ROW_GAP + ROW_PAD
+}
+
+/// Muted helper text under a row label; returns its height.
+fn description(canvas: &Canvas, x: f32, y: f32, width: f32, text: &str) -> f32 {
+    let area = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, 200.0));
+    let galley = canvas.wrapped(area, text, 15.0, theme::TEXT_MUTED, false);
+    let height = galley.rect.height() / canvas.scale;
+    canvas.galley_clipped(area.min, galley, theme::TEXT_MUTED, area);
+    height
+}
+
+fn description_width(canvas: &Canvas, width: f32, text: &str) -> f32 {
+    let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 200.0));
+    canvas
+        .wrapped(area, text, 15.0, theme::TEXT_MUTED, false)
+        .rect
+        .width()
+        / canvas.scale
+}
+
+/// A labelled slider. `y` is the top of the label; returns the outcome and
+/// the y where the next row should start.
 fn slider(
     canvas: &mut Canvas,
     id: &str,
@@ -817,9 +1130,15 @@ fn slider(
     label: &str,
     value: f32,
     drag: &mut Option<String>,
-) -> Option<SliderOutcome> {
-    let track = Rect::from_min_size(Pos2::new(x, y + 34.0), Vec2::new(520.0, 10.0));
-    let hit = Rect::from_min_size(Pos2::new(x, y + 12.0), Vec2::new(600.0, 66.0));
+) -> (Option<SliderOutcome>, f32) {
+    let track = Rect::from_min_size(Pos2::new(x, y + 38.0), Vec2::new(SLIDER_TRACK, 10.0));
+    let outline = Rect::from_min_max(
+        Pos2::new(x - ROW_PAD, y - ROW_PAD),
+        Pos2::new(
+            x + SLIDER_WIDTH + ROW_PAD,
+            track.center().y + 10.0 + ROW_PAD,
+        ),
+    );
     let (pointer, down, pressed) = canvas.ui.input(|input| {
         (
             input.pointer.interact_pos(),
@@ -827,7 +1146,7 @@ fn slider(
             input.pointer.primary_pressed(),
         )
     });
-    let hit_screen = canvas.screen_rect(hit);
+    let hit_screen = canvas.screen_rect(outline);
     let track_screen = canvas.screen_rect(track);
     if pressed
         && drag.is_none()
@@ -856,9 +1175,10 @@ fn slider(
             });
         }
     }
+    let response = canvas.focusable(id, outline, Sense::click());
     canvas.text(
         Pos2::new(x, y),
-        Align2::LEFT_CENTER,
+        Align2::LEFT_TOP,
         label,
         20.0,
         theme::TEXT_SECONDARY,
@@ -870,51 +1190,43 @@ fn slider(
     let knob = Pos2::new(track.min.x + track.width() * shown, track.center().y);
     canvas.circle_filled(knob, 10.0, theme::TEXT_PRIMARY);
     canvas.text(
-        Pos2::new(track.max.x + 28.0, track.center().y),
-        Align2::LEFT_CENTER,
+        Pos2::new(x + SLIDER_WIDTH, track.center().y),
+        Align2::RIGHT_CENTER,
         format!("{:.0}%", shown * 100.0),
         18.0,
         theme::TEXT_MUTED,
         false,
     );
-    let response = canvas.focusable(id, hit, Sense::click());
     if response.focused {
-        canvas.focus_ring(
-            Rect::from_min_size(Pos2::new(x - 8.0, y - 8.0), Vec2::new(556.0, 72.0)),
-            0,
-        );
+        canvas.focus_ring(outline, 0);
     }
-    result
+    (result, next_row(outline))
 }
 
-fn toggle(canvas: &mut Canvas, id: &str, x: f32, y: f32, label: &str, value: bool) -> bool {
-    let row = Rect::from_min_size(Pos2::new(x, y - 12.0), Vec2::new(760.0, 48.0));
-    let response = canvas.focusable(id, row, Sense::click());
-    let box_rect = Rect::from_min_size(Pos2::new(x, y - 6.0), Vec2::splat(26.0));
-    canvas.rect_stroke(
-        box_rect,
-        1,
-        Stroke::new(1.5, Color32::from_white_alpha(110)),
-    );
-    if value {
-        canvas.rect_filled(box_rect.shrink(6.0), 0, theme::ACCENT);
-    }
-    canvas.text(
-        Pos2::new(x + 44.0, y + 8.0),
-        Align2::LEFT_CENTER,
-        label,
-        20.0,
-        theme::TEXT_SECONDARY,
-        false,
-    );
-    if response.focused {
-        let label_width = canvas.text_width(label, 20.0, false) + 76.0;
-        canvas.focus_ring(
-            Rect::from_min_size(Pos2::new(x - 16.0, y - 12.0), Vec2::new(label_width, 48.0)),
-            0,
-        );
-    }
-    if response.activated {
+struct RowResult {
+    activated: bool,
+    next: f32,
+}
+
+/// A checkbox row with an optional description. `y` is the top of the box.
+fn toggle(
+    canvas: &mut Canvas,
+    id: &str,
+    x: f32,
+    y: f32,
+    width: f32,
+    label: &str,
+    help: Option<&str>,
+    value: bool,
+) -> RowResult {
+    let marker = |canvas: &Canvas, rect: Rect| {
+        canvas.rect_stroke(rect, 1, Stroke::new(1.5, Color32::from_white_alpha(110)));
+        if value {
+            canvas.rect_filled(rect.shrink(6.0), 0, theme::ACCENT);
+        }
+    };
+    let result = check_row(canvas, id, x, y, width, label, help, marker);
+    if result.activated {
         // Toggles have their own switch sound instead of the generic select
         // click that focusable() queues for every activation.
         if matches!(canvas.sfx.last(), Some(Sfx::Select)) {
@@ -922,5 +1234,80 @@ fn toggle(canvas: &mut Canvas, id: &str, x: f32, y: f32, label: &str, value: boo
         }
         canvas.sfx.push(Sfx::Toggle);
     }
-    response.activated
+    result
+}
+
+/// One option of a pick-one group, drawn as a radio button.
+fn choice(canvas: &mut Canvas, id: &str, x: f32, y: f32, label: &str, selected: bool) -> RowResult {
+    let marker = |canvas: &Canvas, rect: Rect| {
+        canvas.circle_stroke(
+            rect.center(),
+            13.0,
+            Stroke::new(1.5, Color32::from_white_alpha(110)),
+        );
+        if selected {
+            canvas.circle_filled(rect.center(), 7.0, theme::ACCENT);
+        }
+    };
+    check_row(canvas, id, x, y, f32::INFINITY, label, None, marker)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_row(
+    canvas: &mut Canvas,
+    id: &str,
+    x: f32,
+    y: f32,
+    width: f32,
+    label: &str,
+    help: Option<&str>,
+    marker: impl Fn(&Canvas, Rect),
+) -> RowResult {
+    const TEXT_X: f32 = 44.0;
+    let text_width = (width - TEXT_X).max(100.0);
+    let label_width = canvas.text_width(label, 20.0, false);
+    let help_width = help.map_or(0.0, |text| description_width(canvas, text_width, text));
+    let help_height = help.map_or(0.0, |text| {
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(text_width, 200.0));
+        canvas
+            .wrapped(area, text, 15.0, theme::TEXT_MUTED, false)
+            .rect
+            .height()
+            / canvas.scale
+    });
+    let content_bottom = if help.is_some() {
+        y + 34.0 + help_height
+    } else {
+        y + 26.0
+    };
+    let outline = Rect::from_min_max(
+        Pos2::new(x - ROW_PAD, y - ROW_PAD),
+        Pos2::new(
+            x + TEXT_X + label_width.max(help_width) + ROW_PAD,
+            content_bottom + ROW_PAD,
+        ),
+    );
+    let response = canvas.focusable(id, outline, Sense::click());
+    marker(
+        canvas,
+        Rect::from_min_size(Pos2::new(x, y), Vec2::splat(26.0)),
+    );
+    canvas.text(
+        Pos2::new(x + TEXT_X, y + 13.0),
+        Align2::LEFT_CENTER,
+        label,
+        20.0,
+        theme::TEXT_SECONDARY,
+        false,
+    );
+    if let Some(text) = help {
+        description(canvas, x + TEXT_X, y + 34.0, text_width, text);
+    }
+    if response.focused {
+        canvas.focus_ring(outline, 0);
+    }
+    RowResult {
+        activated: response.activated,
+        next: next_row(outline),
+    }
 }

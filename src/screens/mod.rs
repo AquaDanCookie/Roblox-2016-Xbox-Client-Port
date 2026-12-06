@@ -9,8 +9,10 @@ pub mod home;
 pub mod launch;
 pub mod placeholder;
 pub mod profile;
+pub mod recent;
 pub mod search;
 pub mod settings;
+pub mod sidebar;
 pub mod signin;
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
@@ -27,6 +29,7 @@ pub enum Screen {
     Home,
     Games,
     Favorites,
+    Recent,
     Search,
     Details,
     Settings,
@@ -241,7 +244,7 @@ pub fn ellipsis_button(canvas: &mut Canvas, id: &str, rect: Rect) -> bool {
         );
     }
     if response.focused || response.hovered {
-        canvas.focus_ring(rect, 0);
+        canvas.focus_ring_around(rect);
     }
     response.activated
 }
@@ -401,7 +404,7 @@ pub fn button(
         };
         canvas.rect_filled(rect, 0, fill);
         if response.focused || (response.hovered && enabled && !canvas.hover_enabled) {
-            canvas.focus_ring(rect, 0);
+            canvas.focus_ring_around(rect);
         } else if canvas.hover_enabled && response.hovered && enabled {
             canvas.rect_stroke(rect, 0, Stroke::new(1.0, Color32::from_white_alpha(80)));
         }
@@ -449,7 +452,9 @@ pub fn text_link(canvas: &mut Canvas, id: &str, rect: Rect, label: &str, enabled
 }
 
 pub fn back_button(canvas: &mut Canvas, id: &str, label: &str) -> bool {
-    let rect = Rect::from_min_size(Pos2::new(132.0, 40.0), Vec2::new(180.0, 48.0));
+    // Sized to the label so the outline hugs the arrow and the text.
+    let width = 52.0 + canvas.text_width(label, 24.0, true) + 14.0;
+    let rect = Rect::from_min_size(Pos2::new(132.0, 40.0), Vec2::new(width, 48.0));
     let response = canvas.focusable(id, rect, Sense::click());
     let center = Pos2::new(rect.min.x + 24.0, rect.center().y);
     canvas.circle_stroke(center, 18.0, Stroke::new(2.0, theme::TEXT_PRIMARY));
@@ -480,7 +485,7 @@ pub fn back_button(canvas: &mut Canvas, id: &str, label: &str) -> bool {
         true,
     );
     if response.focused || response.hovered {
-        canvas.focus_ring(rect, 0);
+        canvas.focus_ring_around(rect);
     }
     response.activated
 }
@@ -497,7 +502,22 @@ pub fn game_card(
     game: &GameSummary,
     texture: Option<&TextureHandle>,
 ) -> bool {
-    let response = canvas.focusable(id, rect, Sense::click());
+    game_card_with_detail(canvas, id, rect, rect, game, texture, None)
+}
+
+/// `hit` is the clickable part of `rect`, smaller than it when the card is
+/// partly scrolled out of a clipped grid. `detail` replaces the default
+/// "N playing" caption line.
+pub fn game_card_with_detail(
+    canvas: &mut Canvas,
+    id: &str,
+    rect: Rect,
+    hit: Rect,
+    game: &GameSummary,
+    texture: Option<&TextureHandle>,
+    detail: Option<&str>,
+) -> bool {
+    let response = canvas.focusable(id, hit, Sense::click());
 
     match texture {
         Some(texture) => canvas.image_cover(texture, rect, Color32::WHITE),
@@ -517,14 +537,16 @@ pub fn game_card(
         let name = util::truncate_to_width(&game.name, rect.width() - 42.0, |text| {
             canvas.text_width(text, 28.0, false)
         });
-        let detail = if game.creator_name.is_empty() {
-            format!("{} playing", util::format_count(game.player_count))
-        } else {
-            format!(
+        let detail = match detail {
+            Some(detail) => detail.to_owned(),
+            None if game.creator_name.is_empty() => {
+                format!("{} playing", util::format_count(game.player_count))
+            }
+            None => format!(
                 "{} playing · by {}",
                 util::format_count(game.player_count),
                 game.creator_name
-            )
+            ),
         };
         let detail = util::truncate_to_width(&detail, rect.width() - 42.0, |text| {
             canvas.text_width(text, 16.0, false)
@@ -573,6 +595,199 @@ pub fn game_card(
     }
 
     response.activated
+}
+
+pub struct GridCard<'a> {
+    pub game: &'a GameSummary,
+    pub texture: Option<TextureHandle>,
+    pub detail: Option<String>,
+}
+
+/// Vertically scrolling grid of square game cards, used by Favorites and
+/// Recently Played. Returns the index of the activated card.
+#[allow(clippy::too_many_arguments)]
+pub fn game_grid(
+    canvas: &mut Canvas,
+    id_prefix: &str,
+    viewport: Rect,
+    columns: usize,
+    card: f32,
+    gap: f32,
+    cards: &[GridCard],
+    scroll: &mut f32,
+    drag: &mut Option<ScrollDrag>,
+) -> Option<usize> {
+    let columns = columns.max(1);
+    let rows = cards.len().div_ceil(columns);
+    let step = card + gap;
+    let content_height = (rows as f32 * step - gap).max(0.0);
+    let max_scroll = (content_height - viewport.height()).max(0.0);
+
+    let wheel = canvas.ui.input(|input| input.smooth_scroll_delta.y);
+    if wheel != 0.0
+        && canvas
+            .ui
+            .rect_contains_pointer(canvas.screen_rect(viewport))
+    {
+        *scroll -= wheel;
+    }
+    // Keep the keyboard or gamepad focus on screen. Mouse hover is left
+    // alone so a half-visible card does not yank the grid while pointing.
+    if canvas.focus_visible
+        && let Some(index) = canvas
+            .focus
+            .current
+            .as_deref()
+            .and_then(|id| id.strip_prefix(id_prefix))
+            .and_then(|rest| rest.strip_prefix(":card:"))
+            .and_then(|index| index.parse::<usize>().ok())
+    {
+        let top = (index / columns) as f32 * step;
+        if top < *scroll {
+            *scroll = top;
+        } else if top + card > *scroll + viewport.height() {
+            *scroll = top + card - viewport.height();
+        }
+    }
+    *scroll = scroll.clamp(0.0, max_scroll);
+
+    let clipped = canvas.painter.with_clip_rect(canvas.screen_rect(viewport));
+    let original_painter = std::mem::replace(&mut canvas.painter, clipped);
+    let mut activated = None;
+    for (index, entry) in cards.iter().enumerate() {
+        let rect = Rect::from_min_size(
+            Pos2::new(
+                viewport.min.x + (index % columns) as f32 * step,
+                viewport.min.y + (index / columns) as f32 * step - *scroll,
+            ),
+            Vec2::splat(card),
+        );
+        let id = format!("{id_prefix}:card:{index}");
+        let hit = rect.intersect(viewport);
+        if hit.height() < 1.0 {
+            // Off-screen cards stay reachable with the D-pad; the grid scrolls
+            // to them on the next frame.
+            canvas.register(id, rect, true);
+            continue;
+        }
+        if game_card_with_detail(
+            canvas,
+            &id,
+            rect,
+            hit,
+            entry.game,
+            entry.texture.as_ref(),
+            entry.detail.as_deref(),
+        ) {
+            activated = Some(index);
+        }
+    }
+    canvas.painter = original_painter;
+
+    let track = Rect::from_min_size(
+        Pos2::new(viewport.max.x + 14.0, viewport.min.y),
+        Vec2::new(5.0, viewport.height()),
+    );
+    drag_scrollbar(
+        canvas,
+        &format!("{id_prefix}:scrollbar"),
+        track,
+        content_height,
+        viewport.height(),
+        scroll,
+        drag,
+    );
+    activated
+}
+
+/// Geometry of a clipped, vertically scrolling grid of equal tiles. `tile` is
+/// the focusable area; `step` is the distance between tile origins, so any
+/// caption below a tile lives in `step - tile`.
+pub struct TileGrid<'a> {
+    pub id_prefix: &'a str,
+    pub viewport: Rect,
+    pub columns: usize,
+    pub tile: Vec2,
+    pub step: Vec2,
+}
+
+/// Lays out `count` tiles and calls `draw(canvas, index, rect, hit, id)` for
+/// each visible one, where `hit` is the part of `rect` inside the viewport.
+/// Tile ids are `{id_prefix}:{index}`. Off-screen tiles stay reachable with
+/// the D-pad, and keyboard or gamepad focus scrolls the grid to follow.
+pub fn tile_grid(
+    canvas: &mut Canvas,
+    grid: &TileGrid,
+    count: usize,
+    scroll: &mut f32,
+    drag: &mut Option<ScrollDrag>,
+    mut draw: impl FnMut(&mut Canvas, usize, Rect, Rect, &str),
+) {
+    let columns = grid.columns.max(1);
+    let rows = count.div_ceil(columns);
+    let content_height = (rows as f32 * grid.step.y - (grid.step.y - grid.tile.y)).max(0.0);
+    let max_scroll = (content_height - grid.viewport.height()).max(0.0);
+
+    let wheel = canvas.ui.input(|input| input.smooth_scroll_delta.y);
+    if wheel != 0.0
+        && canvas
+            .ui
+            .rect_contains_pointer(canvas.screen_rect(grid.viewport))
+    {
+        *scroll -= wheel;
+    }
+    if canvas.focus_visible
+        && let Some(index) = canvas
+            .focus
+            .current
+            .as_deref()
+            .and_then(|id| id.strip_prefix(grid.id_prefix))
+            .and_then(|rest| rest.strip_prefix(':'))
+            .and_then(|index| index.parse::<usize>().ok())
+    {
+        let top = (index / columns) as f32 * grid.step.y;
+        if top < *scroll {
+            *scroll = top;
+        } else if top + grid.step.y > *scroll + grid.viewport.height() {
+            *scroll = top + grid.step.y - grid.viewport.height();
+        }
+    }
+    *scroll = scroll.clamp(0.0, max_scroll);
+
+    let clipped = canvas
+        .painter
+        .with_clip_rect(canvas.screen_rect(grid.viewport));
+    let original_painter = std::mem::replace(&mut canvas.painter, clipped);
+    for index in 0..count {
+        let rect = Rect::from_min_size(
+            Pos2::new(
+                grid.viewport.min.x + (index % columns) as f32 * grid.step.x,
+                grid.viewport.min.y + (index / columns) as f32 * grid.step.y - *scroll,
+            ),
+            grid.tile,
+        );
+        let id = format!("{}:{index}", grid.id_prefix);
+        let hit = rect.intersect(grid.viewport);
+        if hit.height() < 1.0 {
+            canvas.register(id, rect, true);
+            continue;
+        }
+        draw(canvas, index, rect, hit, &id);
+    }
+    canvas.painter = original_painter;
+
+    drag_scrollbar(
+        canvas,
+        &format!("{}:scrollbar", grid.id_prefix),
+        Rect::from_min_size(
+            Pos2::new(grid.viewport.max.x + 12.0, grid.viewport.min.y),
+            Vec2::new(5.0, grid.viewport.height()),
+        ),
+        content_height,
+        grid.viewport.height(),
+        scroll,
+        drag,
+    );
 }
 
 pub fn error_panel(
@@ -704,6 +919,69 @@ pub fn drag_scrollbar(
         2,
         theme::TEXT_MUTED,
     );
+}
+
+/// The 2016 shell's default profile picture, measured from captures of its
+/// friend list: a slate tile with a small pale head-and-shoulders bust.
+/// Used wherever a person has no headshot yet.
+pub fn default_profile(canvas: &Canvas, rect: Rect) {
+    canvas.rect_filled(rect, 0, Color32::from_rgb(61, 87, 97));
+    let size = rect.width().min(rect.height());
+    let glyph = Color32::from_rgb(155, 168, 174);
+    let center = Pos2::new(rect.center().x, rect.min.y + rect.height() * 0.5);
+    canvas.circle_filled(
+        Pos2::new(center.x, center.y - size * 0.10),
+        size * 0.11,
+        glyph,
+    );
+    let shoulders = Rect::from_min_max(
+        Pos2::new(center.x - size * 0.15, center.y + size * 0.03),
+        Pos2::new(center.x + size * 0.15, center.y + size * 0.24),
+    );
+    canvas.rect_filled(shoulders, (size * 0.07).min(255.0) as u8, glyph);
+}
+
+/// This frame's scrolling for a sideways list, split by device. Positive is
+/// toward the end of the list; vertical wheels scroll sideways too.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScrollInput {
+    /// Mouse wheel notches (fractions on high-resolution wheels).
+    pub notches: f32,
+    /// Trackpad distance in canvas units, already scaled by the speed setting.
+    pub distance: f32,
+}
+
+pub fn scroll_input(canvas: &Canvas, speed: f32) -> ScrollInput {
+    let speed = speed.clamp(0.25, 2.0);
+    let scale = canvas.scale.max(0.1);
+    canvas.ui.input(|input| {
+        let mut scroll = ScrollInput::default();
+        for event in &input.events {
+            let egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            if modifiers.ctrl || modifiers.command {
+                continue;
+            }
+            let amount = -if delta.x.abs() > delta.y.abs() {
+                delta.x
+            } else {
+                delta.y
+            };
+            match unit {
+                egui::MouseWheelUnit::Line => scroll.notches += amount,
+                egui::MouseWheelUnit::Page => scroll.notches += amount * 3.0,
+                egui::MouseWheelUnit::Point => scroll.distance += amount / scale * speed,
+            }
+        }
+        scroll
+    })
 }
 
 pub fn drag_horizontal_scrollbar(

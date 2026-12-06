@@ -15,13 +15,16 @@ use crate::background;
 use crate::canvas::Canvas;
 use crate::config::{Config, Paths};
 use crate::focus::{Dir, FocusItem, FocusState};
+use crate::glide::Glide;
+use crate::history::PlayHistory;
 use crate::images::ImageCache;
+use crate::ingame::{ClassicOptions, CursorStyle, InGame, SoberSettings};
 use crate::input::{self, Action, Gamepad};
 use crate::launch::{self, LaunchLog, LaunchRuntime};
 use crate::models::{
     AuthenticatedUser, AvatarAsset, AvatarAssetType, AvatarBundlesBundle, AvatarScales, BodyColors,
     ChatConversation, ChatMessage, DetailsBundle, EquippedEmote, GameSummary, InventoryItem, Load,
-    OutfitFile, PlatformOutfitsBundle, ProfileBundle, SavedOutfit, SortInfo,
+    PlatformOutfitsBundle, ProfileBundle, SortInfo,
 };
 use crate::screens::{NavTab, Screen, ScrollDrag};
 use crate::theme;
@@ -44,6 +47,8 @@ pub struct StartOptions {
     pub demo_play: bool,
     pub demo_search_play: bool,
     pub demo_settings_video: bool,
+    pub demo_keys: Option<String>,
+    pub demo_pointer: Option<String>,
     pub import_sober: bool,
     pub no_audio: bool,
 }
@@ -72,6 +77,14 @@ pub struct App {
     pub games: GamesState,
     pub browse: BrowseState,
     pub favorites: FavoritesState,
+    pub recent: RecentState,
+    pub history: PlayHistory,
+    pub ingame: InGame,
+    pub sober_settings: Option<Result<SoberSettings, String>>,
+    pub sober_settings_read: Option<Instant>,
+    pub overlay_file_count: usize,
+    pub presence_refreshed: Instant,
+    pub thumbnail_retry_at: Option<Instant>,
     pub favorite_states: HashMap<u64, bool>,
     pub favorite_status_requested: HashSet<u64>,
     pub favorite_pending: HashSet<u64>,
@@ -83,6 +96,7 @@ pub struct App {
     pub settings: SettingsState,
     pub profile: ProfileState,
     pub add_friend: AddFriendState,
+    pub sidebar: Option<crate::screens::sidebar::SideBar>,
     pub chat: ChatState,
     pub avatar_edit: AvatarEditState,
     pub launch: LaunchState,
@@ -106,6 +120,15 @@ pub struct App {
     pub avatar_refresh_at: Option<Instant>,
     pub lock_input: bool,
     pub demo: Option<DemoRun>,
+    /// Scripted pointer and wheel input for testing, one step per frame.
+    demo_pointer: Vec<DemoInput>,
+    demo_pointer_index: usize,
+    /// Canvas origin and scale from the last frame, to map canvas points
+    /// to window points.
+    canvas_transform: (Pos2, f32),
+    /// Rendered classic arrows for this menu, by style and pixel density.
+    shell_cursors: HashMap<(crate::cursor::CursorStyle, u32), TextureHandle>,
+    pointer_over_control: bool,
     pub started: Instant,
 }
 
@@ -161,6 +184,33 @@ impl DemoRun {
         }
     }
 
+    fn keys(list: &str) -> Self {
+        let steps = list
+            .split(',')
+            .filter_map(|key| match key.trim().to_ascii_lowercase().as_str() {
+                "up" => Some(Action::Navigate(Dir::Up)),
+                "down" => Some(Action::Navigate(Dir::Down)),
+                "left" => Some(Action::Navigate(Dir::Left)),
+                "right" => Some(Action::Navigate(Dir::Right)),
+                "confirm" | "a" => Some(Action::Confirm),
+                "back" | "b" => Some(Action::Back),
+                "tabnext" => Some(Action::TabNext),
+                "tabprev" => Some(Action::TabPrev),
+                other => {
+                    log::warn!("unknown demo key: {other}");
+                    None
+                }
+            })
+            .enumerate()
+            .map(|(index, action)| (Duration::from_millis(3000 + index as u64 * 600), action))
+            .collect();
+        Self {
+            start: Instant::now(),
+            steps,
+            index: 0,
+        }
+    }
+
     fn settings_video() -> Self {
         Self {
             start: Instant::now(),
@@ -204,21 +254,51 @@ pub struct CatalogState {
     pub requested_content: HashSet<String>,
     pub thumbnail_urls: HashMap<u64, String>,
     pub requested_thumbnails: HashSet<u64>,
+    pub thumbnail_attempts: HashMap<u64, u8>,
 }
 
 #[derive(Default)]
 pub struct GamesState {
-    pub scroll: f32,
-    pub scroll_target: f32,
+    pub glide: Glide,
     pub home_offset: usize,
     pub last_focus: Option<String>,
-    pub wheel_cooldown: f32,
 }
 
 pub struct FavoritesState {
     pub games: Load<Vec<GameSummary>>,
     pub requested: bool,
     pub from: Screen,
+    pub scroll: f32,
+}
+
+/// Recently played: the account's Roblox "Continue" row merged with the
+/// games joined through this shell.
+pub struct RecentState {
+    pub server: Load<Vec<GameSummary>>,
+    pub requested: bool,
+    pub from: Screen,
+    pub scroll: f32,
+}
+
+/// What the Launch screen hands to Sober.
+#[derive(Clone, Debug, Default)]
+pub struct LaunchTarget {
+    pub name: String,
+    pub place_id: u64,
+    /// 0 when only the place is known; it is resolved for the play history.
+    pub universe_id: u64,
+    pub game_instance: Option<String>,
+}
+
+impl LaunchTarget {
+    pub fn game(game: &GameSummary) -> Self {
+        Self {
+            name: game.name.clone(),
+            place_id: game.root_place_id,
+            universe_id: game.universe_id,
+            game_instance: None,
+        }
+    }
 }
 
 pub struct LightboxState {
@@ -234,12 +314,24 @@ pub struct BrowseState {
     pub title: String,
     pub from: Screen,
     pub selected: usize,
-    pub scroll_pos: f32,
+    /// Carousel position in cards; the selected card sits at whole values.
+    pub glide: Glide,
     pub opened_at: Instant,
     pub closing_at: Option<Instant>,
-    pub card_rects: Vec<Rect>,
-    pub wheel_accum: f32,
-    pub wheel_cooldown: f32,
+}
+
+impl BrowseState {
+    pub fn new(sort_id: String, title: String, from: Screen) -> Self {
+        Self {
+            sort_id,
+            title,
+            from,
+            selected: 0,
+            glide: Glide::items(),
+            opened_at: Instant::now(),
+            closing_at: None,
+        }
+    }
 }
 
 pub struct SearchState {
@@ -251,6 +343,7 @@ pub struct SearchState {
     pub last_edit: Instant,
     pub last_submitted: String,
     pub return_screen: Screen,
+    pub scroll: f32,
 }
 
 pub struct DetailsState {
@@ -406,9 +499,6 @@ pub struct AvatarEditState {
     pub appearance_saving: bool,
     pub pending_save: bool,
     pub status: Option<(String, bool)>,
-    pub outfits: Vec<SavedOutfit>,
-    pub outfits_for: Option<u64>,
-    pub outfit_name: String,
     pub bundles: Load<AvatarBundlesBundle>,
     pub bundles_requested: bool,
     pub platform_outfits: Load<PlatformOutfitsBundle>,
@@ -425,9 +515,13 @@ pub struct AvatarEditState {
     pub picker_val: f32,
     pub picker_hex: String,
     pub picker_drag: Option<u8>,
+    /// Focus id of a 2D control grabbed with A; the D-pad moves its knob
+    /// until A or B releases it.
+    pub adjusting: Option<String>,
 }
 
 pub struct ChatState {
+    pub sending: bool,
     pub conversations: Load<Vec<ChatConversation>>,
     pub requested: bool,
     pub selected: Option<String>,
@@ -473,15 +567,17 @@ pub enum SettingsTab {
     Account,
     Audio,
     Video,
+    InGame,
     Controls,
     Diagnostics,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 6] = [
         SettingsTab::Account,
         SettingsTab::Audio,
         SettingsTab::Video,
+        SettingsTab::InGame,
         SettingsTab::Controls,
         SettingsTab::Diagnostics,
     ];
@@ -491,6 +587,7 @@ impl SettingsTab {
             SettingsTab::Account => "Account",
             SettingsTab::Audio => "Audio",
             SettingsTab::Video => "Video",
+            SettingsTab::InGame => "In-Game",
             SettingsTab::Controls => "Controls",
             SettingsTab::Diagnostics => "Diagnostics",
         }
@@ -501,19 +598,14 @@ impl SettingsTab {
             SettingsTab::Account => "settings:tab:account",
             SettingsTab::Audio => "settings:tab:audio",
             SettingsTab::Video => "settings:tab:video",
+            SettingsTab::InGame => "settings:tab:ingame",
             SettingsTab::Controls => "settings:tab:controls",
             SettingsTab::Diagnostics => "settings:tab:diagnostics",
         }
     }
 
     pub fn index(self) -> usize {
-        match self {
-            SettingsTab::Account => 0,
-            SettingsTab::Audio => 1,
-            SettingsTab::Video => 2,
-            SettingsTab::Controls => 3,
-            SettingsTab::Diagnostics => 4,
-        }
+        Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0)
     }
 
     pub fn from_index(index: usize) -> Self {
@@ -528,6 +620,7 @@ impl SettingsTab {
             "account" => Some(SettingsTab::Account),
             "audio" => Some(SettingsTab::Audio),
             "video" => Some(SettingsTab::Video),
+            "in-game" | "ingame" => Some(SettingsTab::InGame),
             "controls" => Some(SettingsTab::Controls),
             "diagnostics" => Some(SettingsTab::Diagnostics),
             _ => None,
@@ -549,6 +642,8 @@ pub enum LaunchPhase {
 pub struct LaunchState {
     pub name: String,
     pub root_place_id: u64,
+    pub universe_id: u64,
+    pub game_instance: Option<String>,
     pub started: Instant,
     pub from: Screen,
     pub phase: LaunchPhase,
@@ -560,6 +655,8 @@ pub struct LaunchState {
     pub log_path: Option<PathBuf>,
     pub message: Option<String>,
     pub last_poll: Instant,
+    /// Set when the user cancels; the screen shows "Canceling..." briefly.
+    pub cancel_at: Option<Instant>,
 }
 
 pub struct Toast {
@@ -589,8 +686,8 @@ impl Transition {
         if !self.active() || self.duration.is_zero() {
             return 0;
         }
-        let t = (self.start.elapsed().as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
-        (180.0 * (1.0 - t)) as u8
+        let t = self.start.elapsed().as_secs_f32() / self.duration.as_secs_f32();
+        (180.0 * (1.0 - theme::ease_quad_in_out(t))) as u8
     }
 }
 
@@ -654,8 +751,12 @@ impl App {
         let demo_play = options.demo_play;
         let demo_search_play = options.demo_search_play;
         let demo_settings_video = options.demo_settings_video;
+        let demo_keys = options.demo_keys.clone();
         let import_sober = options.import_sober;
         let session_store = SessionStore::new(paths.clone());
+        let mut history = PlayHistory::new(paths.history_dir());
+        history.load_for(0);
+        let ingame = InGame::new(&paths);
 
         let mut app = Self {
             paths,
@@ -684,25 +785,29 @@ impl App {
                 requested_content: HashSet::new(),
                 thumbnail_urls: HashMap::new(),
                 requested_thumbnails: HashSet::new(),
+                thumbnail_attempts: HashMap::new(),
             },
             games: GamesState::default(),
-            browse: BrowseState {
-                sort_id: String::new(),
-                title: String::new(),
-                from: Screen::Games,
-                selected: 0,
-                scroll_pos: 0.0,
-                opened_at: Instant::now(),
-                closing_at: None,
-                card_rects: Vec::new(),
-                wheel_accum: 0.0,
-                wheel_cooldown: 0.0,
-            },
+            browse: BrowseState::new(String::new(), String::new(), Screen::Games),
             favorites: FavoritesState {
                 games: Load::Idle,
                 requested: false,
                 from: Screen::Games,
+                scroll: 0.0,
             },
+            recent: RecentState {
+                server: Load::Idle,
+                requested: false,
+                from: Screen::Games,
+                scroll: 0.0,
+            },
+            history,
+            ingame,
+            sober_settings: None,
+            sober_settings_read: None,
+            overlay_file_count: 0,
+            presence_refreshed: Instant::now(),
+            thumbnail_retry_at: None,
             favorite_states: HashMap::new(),
             favorite_status_requested: HashSet::new(),
             favorite_pending: HashSet::new(),
@@ -718,6 +823,7 @@ impl App {
                 last_edit: Instant::now(),
                 last_submitted: String::new(),
                 return_screen: Screen::Games,
+                scroll: 0.0,
             },
             details: DetailsState {
                 universe_id: 0,
@@ -745,6 +851,7 @@ impl App {
                 bundle: Load::Idle,
                 requested: false,
             },
+            sidebar: None,
             add_friend: AddFriendState {
                 username: String::new(),
                 target: None,
@@ -754,6 +861,7 @@ impl App {
                 focus_requested: false,
             },
             chat: ChatState {
+                sending: false,
                 conversations: Load::Idle,
                 requested: false,
                 selected: None,
@@ -788,9 +896,6 @@ impl App {
                 appearance_saving: false,
                 pending_save: false,
                 status: None,
-                outfits: Vec::new(),
-                outfits_for: None,
-                outfit_name: String::new(),
                 bundles: Load::Idle,
                 bundles_requested: false,
                 platform_outfits: Load::Idle,
@@ -807,10 +912,13 @@ impl App {
                 picker_val: 0.90,
                 picker_hex: "#DA867A".to_owned(),
                 picker_drag: None,
+                adjusting: None,
             },
             launch: LaunchState {
                 name: String::new(),
                 root_place_id: 0,
+                universe_id: 0,
+                game_instance: None,
                 started: Instant::now(),
                 from: Screen::Details,
                 phase: LaunchPhase::Checking,
@@ -822,6 +930,7 @@ impl App {
                 log_path: None,
                 message: None,
                 last_poll: Instant::now(),
+                cancel_at: None,
             },
             gamepad,
             confirm: false,
@@ -842,6 +951,15 @@ impl App {
             focus_visible: false,
             avatar_refresh_at: None,
             lock_input,
+            demo_pointer: options
+                .demo_pointer
+                .as_deref()
+                .map(parse_points)
+                .unwrap_or_default(),
+            demo_pointer_index: 0,
+            canvas_transform: (Pos2::ZERO, 1.0),
+            shell_cursors: HashMap::new(),
+            pointer_over_control: false,
             demo: if demo {
                 Some(DemoRun::new())
             } else if demo_auth {
@@ -855,7 +973,7 @@ impl App {
             } else if demo_settings_video {
                 Some(DemoRun::settings_video())
             } else {
-                None
+                demo_keys.as_deref().map(DemoRun::keys)
             },
             started: Instant::now(),
         };
@@ -909,18 +1027,11 @@ impl App {
                 self.goto(Screen::Details);
             }
             "browse" => {
-                self.browse = BrowseState {
-                    sort_id: "top-trending".to_owned(),
-                    title: "Top Trending".to_owned(),
-                    from: Screen::Games,
-                    selected: 0,
-                    scroll_pos: 0.0,
-                    opened_at: Instant::now(),
-                    closing_at: None,
-                    card_rects: Vec::new(),
-                    wheel_accum: 0.0,
-                    wheel_cooldown: 0.0,
-                };
+                self.browse = BrowseState::new(
+                    "top-trending".to_owned(),
+                    "Top Trending".to_owned(),
+                    Screen::Games,
+                );
                 self.goto(Screen::Browse);
             }
             "profile" => {
@@ -939,23 +1050,15 @@ impl App {
                 self.chat.show_friends = true;
                 self.go_tab(crate::screens::NavTab::Chat);
             }
-            "profilelily" => {
-                self.open_profile(
-                    10149702296,
-                    "OwnerxLKRSUP_Lily".to_owned(),
-                    "Kim_cutiepotato".to_owned(),
-                    None,
-                    "Offline".to_owned(),
-                    0,
-                    Screen::Placeholder,
-                );
-            }
-            "chatjuno" => {
-                self.chat.start_with = Some((6191391921, "Juno".to_owned()));
-                self.chat.selected_name = Some("Juno".to_owned());
-                self.chat.start_requested = false;
-                self.chat.selected = None;
-                self.go_tab(crate::screens::NavTab::Chat);
+            "recent" => self.open_recent(),
+            // Shows the loading screen without starting Sober.
+            "loading" => {
+                self.launch.name = "Natural Disaster Survival".to_owned();
+                self.launch.phase = LaunchPhase::Waiting;
+                self.launch.started = Instant::now();
+                self.launch.last_poll = Instant::now();
+                self.launch.from = Screen::Games;
+                self.goto(Screen::Launch);
             }
             "outfits" => {
                 self.avatar_edit.category = AvatarCategory::Avatars;
@@ -1015,8 +1118,12 @@ impl App {
             }
             "launch" => {
                 self.open_launch(
-                    "Natural Disaster Survival".to_owned(),
-                    189707,
+                    LaunchTarget {
+                        name: "Natural Disaster Survival".to_owned(),
+                        place_id: 189707,
+                        universe_id: 65241,
+                        game_instance: None,
+                    },
                     Screen::Details,
                 );
             }
@@ -1040,15 +1147,26 @@ impl App {
             return;
         }
         log::debug!("screen -> {screen:?}");
+        // Text fields must not keep keyboard capture on a screen they left.
+        match self.screen {
+            Screen::Chat => self.chat.editing = false,
+            Screen::AddFriend => {
+                self.add_friend.editing = false;
+                self.add_friend.focus_requested = false;
+            }
+            Screen::Search => self.search.editing = false,
+            _ => {}
+        }
         self.transition = Transition {
             start: Instant::now(),
             duration: if self.config.reduced_motion {
                 Duration::ZERO
             } else {
-                Duration::from_millis(220)
+                Duration::from_secs_f32(theme::POPUP_SECONDS)
             },
         };
         self.screen = screen;
+        self.sidebar = None;
         self.focus_visible = false;
         self.scroll_drag = None;
         if screen != Screen::Details {
@@ -1069,11 +1187,12 @@ impl App {
                 self.focus.set("nav:GAMES");
             }
             Screen::Favorites => self.focus.set("favorites:back"),
+            Screen::Recent => self.focus.set("recent:back"),
             Screen::SignIn => self.focus.set("signin:signin"),
             Screen::Search => self.focus.set("search:field"),
             Screen::Details => self.focus.set("details:play"),
             Screen::Settings => self.focus.set(self.settings.tab.id()),
-            Screen::Launch => self.focus.set("launch:back"),
+            Screen::Launch => self.focus.set("launch:cancel"),
             Screen::Browse => self.focus.set("browse:back"),
             Screen::Profile => self.focus.set("profile:back"),
             Screen::AddFriend => self.focus.set("addfriend:field"),
@@ -1131,18 +1250,7 @@ impl App {
     }
 
     pub fn open_browse(&mut self, sort_id: String, title: String, from: Screen) {
-        self.browse = BrowseState {
-            sort_id,
-            title,
-            from,
-            selected: 0,
-            scroll_pos: 0.0,
-            opened_at: Instant::now(),
-            closing_at: None,
-            card_rects: Vec::new(),
-            wheel_accum: 0.0,
-            wheel_cooldown: 0.0,
-        };
+        self.browse = BrowseState::new(sort_id, title, from);
         self.music.play_sfx(Sfx::Slide, &self.paths, &self.config);
         self.goto(Screen::Browse);
     }
@@ -1173,6 +1281,7 @@ impl App {
         } else {
             (selected + length - 1) % length
         };
+        self.browse.glide.glide_to(self.browse.selected as f32);
         self.focus
             .set(format!("browse:card:{}", self.browse.selected));
     }
@@ -1257,7 +1366,89 @@ impl App {
         self.favorites.games = Load::Idle;
         self.favorites.requested = false;
         self.favorites.from = Screen::Games;
+        self.favorites.scroll = 0.0;
         self.goto(Screen::Favorites);
+    }
+
+    pub fn open_recent(&mut self) {
+        // Refetch on every visit so a game finished a minute ago shows up.
+        self.recent.server = Load::Idle;
+        self.recent.requested = false;
+        self.recent.from = Screen::Games;
+        self.recent.scroll = 0.0;
+        self.goto(Screen::Recent);
+    }
+
+    fn ensure_recent(&mut self) {
+        if self.recent.requested {
+            return;
+        }
+        self.recent.requested = true;
+        let Some((token, user_id)) = self
+            .session
+            .as_ref()
+            .map(|session| (session.token.expose_secret().to_owned(), session.user.id))
+        else {
+            self.recent.server = Load::Ready(Vec::new());
+            return;
+        };
+        self.recent.server = Load::Loading;
+        self.api
+            .load_recently_played(token, user_id, self.api_tx.clone());
+    }
+
+    /// Roblox's Continue row first, then games joined through this shell
+    /// that the row does not include yet.
+    pub fn recent_games(&self) -> Vec<(GameSummary, Option<u64>)> {
+        let mut seen = HashSet::new();
+        let mut games = Vec::new();
+        let local: HashMap<u64, u64> = self
+            .history
+            .games()
+            .iter()
+            .map(|entry| (entry.universe_id, entry.last_played))
+            .collect();
+        if let Load::Ready(server) = &self.recent.server {
+            for game in server {
+                if seen.insert(game.universe_id) {
+                    games.push((game.clone(), local.get(&game.universe_id).copied()));
+                }
+            }
+        }
+        for entry in self.history.games() {
+            if seen.insert(entry.universe_id) {
+                games.push((entry.summary(), Some(entry.last_played)));
+            }
+        }
+        games
+    }
+
+    /// Joins the server a friend is in when Roblox shares it, otherwise
+    /// the place they are playing.
+    pub fn friend_launch_target(
+        &self,
+        user_id: u64,
+        friend_name: &str,
+        place_id: u64,
+    ) -> LaunchTarget {
+        let presence = self
+            .session
+            .as_ref()
+            .and_then(|session| session.presence.get(&user_id));
+        let name = presence
+            .map(|presence| presence.last_location.trim())
+            .filter(|location| !location.is_empty() && !location.eq_ignore_ascii_case("website"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{friend_name}'s game"));
+        LaunchTarget {
+            name,
+            place_id: presence
+                .map(|presence| presence.place_id)
+                .filter(|id| *id > 0)
+                .unwrap_or(place_id),
+            universe_id: presence.map(|presence| presence.universe_id).unwrap_or(0),
+            game_instance: presence.and_then(|presence| presence.game_id.clone()),
+        }
     }
 
     pub fn ensure_favorite_status(&mut self, universe_id: u64) {
@@ -1314,10 +1505,19 @@ impl App {
         self.api.load_favorites(user_id, self.api_tx.clone());
     }
 
-    pub fn open_launch(&mut self, name: String, root_place_id: u64, from: Screen) {
+    pub fn open_launch(&mut self, target: LaunchTarget, from: Screen) {
+        // Sober may still be open from the previous game. Reap that process
+        // in the background instead of leaving a zombie behind.
+        if let Some(mut child) = self.launch.child.take() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
         self.launch = LaunchState {
-            name,
-            root_place_id,
+            name: target.name,
+            root_place_id: target.place_id,
+            universe_id: target.universe_id,
+            game_instance: target.game_instance,
             started: Instant::now(),
             from,
             phase: LaunchPhase::Checking,
@@ -1329,6 +1529,7 @@ impl App {
             log_path: None,
             message: None,
             last_poll: Instant::now(),
+            cancel_at: None,
         };
         self.goto(Screen::Launch);
     }
@@ -1429,6 +1630,9 @@ impl App {
         self.favorite_pending.clear();
         self.favorites.requested = false;
         self.favorites.games = Load::Idle;
+        self.recent.requested = false;
+        self.recent.server = Load::Idle;
+        self.history.load_for(0);
         self.toast_silent("Signed out.");
         self.goto(Screen::SignIn);
     }
@@ -1445,6 +1649,36 @@ impl App {
         self.api
             .load_friends(token.clone(), user_id, self.api_tx.clone());
         self.api.load_robux(token, user_id, self.api_tx.clone());
+    }
+
+    /// Friend Activity was loaded once at sign-in and went stale. Refresh
+    /// presence every minute, and less often while a game is running.
+    fn refresh_presence(&mut self) {
+        let interval = if self.game_running() {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(60)
+        };
+        if self.presence_refreshed.elapsed() < interval {
+            return;
+        }
+        self.presence_refreshed = Instant::now();
+        let Some(session) = &self.session else {
+            return;
+        };
+        let Load::Ready(friends) = &session.friends else {
+            return;
+        };
+        if friends.is_empty() {
+            return;
+        }
+        let ids = friends.iter().map(|friend| friend.id).collect();
+        self.api.load_presence(
+            session.token.expose_secret().to_owned(),
+            session.user.id,
+            ids,
+            self.api_tx.clone(),
+        );
     }
 
     fn ensure_launch(&mut self) {
@@ -1469,13 +1703,18 @@ impl App {
                     self.start_launch_process();
                 }
             }
-            LaunchPhase::Waiting => {
-                if self.launch.last_poll.elapsed() >= Duration::from_millis(500) {
-                    self.launch.last_poll = Instant::now();
-                    self.poll_launch();
-                }
-            }
             _ => {}
+        }
+    }
+
+    /// Runs on every frame, not only on the Launch screen, so a join is
+    /// still recorded after the player backs out of the waiting screen.
+    fn poll_waiting_launch(&mut self) {
+        if self.launch.phase == LaunchPhase::Waiting
+            && self.launch.last_poll.elapsed() >= Duration::from_millis(500)
+        {
+            self.launch.last_poll = Instant::now();
+            self.poll_launch();
         }
     }
 
@@ -1500,11 +1739,19 @@ impl App {
             self.launch.root_place_id,
             runtime
         );
+        // Sober reads the overlay when it starts, so sync it right before.
+        if runtime == LaunchRuntime::Sober {
+            self.apply_classic_overlay(false);
+        }
         let log = LaunchLog::snapshot(&self.paths.sober_log_dir());
         self.launch.log_path = Some(log.path().to_path_buf());
         self.launch.log = Some(log);
 
-        match launch::spawn_launch(self.launch.root_place_id, runtime) {
+        match launch::spawn_launch(
+            self.launch.root_place_id,
+            self.launch.game_instance.as_deref(),
+            runtime,
+        ) {
             Ok(child) => {
                 self.launch.child = Some(child);
                 self.launch.phase = LaunchPhase::Waiting;
@@ -1522,7 +1769,7 @@ impl App {
     /// Watch the runtime process even when the user has left the Launch
     /// screen. Without this, the menu would stay muted forever after a game
     /// exits while the shell is showing Home or Games.
-    fn poll_game_process(&mut self) {
+    fn poll_game_process(&mut self, ctx: &egui::Context) {
         let mut result = None;
         if let Some(child) = &mut self.launch.child {
             match child.try_wait() {
@@ -1546,6 +1793,93 @@ impl App {
                 "Sober exited before the join was confirmed. Check that Sober is installed and signed in."
                     .to_owned(),
             );
+        } else if self.launch.phase == LaunchPhase::Joined {
+            // The player left the game (Sober closes on leave when that
+            // option is on). Come back to the shell where they started.
+            log::info!("game session ended for place {}", self.launch.root_place_id);
+            self.launch.phase = LaunchPhase::Checking;
+            let name = self.launch.name.clone();
+            if self.screen == Screen::Launch {
+                self.goto(self.launch.from);
+            }
+            self.recent.requested = false;
+            self.toast_silent(format!("Left {name}"));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+    }
+
+    /// Adds the joined game to the local play history. Friend joins only
+    /// know the place, so the experience is looked up first.
+    fn record_play(&mut self) {
+        if self.launch.universe_id == 0 {
+            self.api
+                .resolve_place_game(self.launch.root_place_id, self.api_tx.clone());
+            return;
+        }
+        self.history.record(&GameSummary {
+            universe_id: self.launch.universe_id,
+            root_place_id: self.launch.root_place_id,
+            name: self.launch.name.clone(),
+            player_count: 0,
+            up_votes: 0,
+            down_votes: 0,
+            is_sponsored: false,
+            creator_name: String::new(),
+            genre_l1: String::new(),
+            content_type: "Game".to_owned(),
+        });
+    }
+
+    pub fn classic_options(&self) -> ClassicOptions {
+        ClassicOptions {
+            cursor: self.config.classic_cursor,
+            cursor_style: if self.config.classic_cursor_white {
+                CursorStyle::White
+            } else {
+                CursorStyle::Black
+            },
+            font: self.config.classic_font,
+            user_files: self.config.overlay_user_files,
+        }
+    }
+
+    /// Syncs Sober's asset overlay with the In-Game settings. `announce`
+    /// shows the result; launches only report failures.
+    pub fn apply_classic_overlay(&mut self, announce: bool) {
+        if !announce && !self.ingame.sober_ready() {
+            return;
+        }
+        match self.ingame.apply(self.classic_options()) {
+            Ok(report) => {
+                log::info!(
+                    "asset overlay synced: {} written, {} removed, {} user files",
+                    report.written,
+                    report.removed,
+                    report.user_files
+                );
+                if announce {
+                    self.toast_silent(if self.game_running() {
+                        "Saved. Restart Sober to see the change in game."
+                    } else {
+                        "Saved. Applies the next time a game starts."
+                    });
+                }
+            }
+            Err(error) => {
+                log::warn!("asset overlay sync failed: {error}");
+                self.toast(format!("In-game look: {error}"));
+            }
+        }
+    }
+
+    pub fn refresh_sober_settings(&mut self, force: bool) {
+        let stale = self
+            .sober_settings_read
+            .is_none_or(|read| read.elapsed() > Duration::from_secs(3));
+        if force || stale {
+            self.sober_settings = Some(self.ingame.sober_settings());
+            self.overlay_file_count = self.ingame.user_file_count();
+            self.sober_settings_read = Some(Instant::now());
         }
     }
 
@@ -1598,6 +1932,7 @@ impl App {
             log::info!("launch joined place {}", self.launch.root_place_id);
             self.launch.phase = LaunchPhase::Joined;
             self.launch.message = Some("Sober confirmed the join.".to_owned());
+            self.record_play();
             return;
         }
 
@@ -1616,7 +1951,11 @@ impl App {
         self.launch.check_requested = false;
         self.launch.sober_account = None;
         self.launch.session_error = None;
-        self.launch.child = None;
+        if let Some(mut child) = self.launch.child.take() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
         self.launch.log = None;
         self.launch.log_path = None;
         self.launch.message = None;
@@ -1639,10 +1978,16 @@ impl App {
         self.goto(self.launch.from);
     }
 
+    pub fn begin_launch_cancel(&mut self) {
+        if self.launch.cancel_at.is_none() {
+            self.launch.cancel_at = Some(Instant::now());
+        }
+    }
+
     /// True while the launched runtime is still open. The menu soundtrack is
     /// suppressed for the whole session so it cannot play over the game when
     /// the shell is behind the Sober window.
-    fn game_running(&self) -> bool {
+    pub fn game_running(&self) -> bool {
         self.launch.child.is_some()
             && matches!(
                 self.launch.phase,
@@ -1704,6 +2049,12 @@ impl App {
     }
 
     pub fn ensure_thumbnails_for(&mut self, games: &[GameSummary]) {
+        if self
+            .thumbnail_retry_at
+            .is_some_and(|retry| Instant::now() < retry)
+        {
+            return;
+        }
         let ids: Vec<u64> = games
             .iter()
             .map(|game| game.universe_id)
@@ -1754,6 +2105,7 @@ impl App {
         }
         self.search.last_submitted = self.search.query.clone();
         self.search.results = Load::Loading;
+        self.search.scroll = 0.0;
         self.api_status = "Searching".to_owned();
         self.api.search(query, self.api_tx.clone());
     }
@@ -1783,10 +2135,14 @@ impl App {
                         // only as they come near the viewport, so a single
                         // startup does not fire nineteen content requests.
                         let step = crate::screens::games::COLUMN_STEP;
-                        let first = (self.games.scroll / step).floor() as usize;
-                        let last = ((self.games.scroll + crate::screens::games::VIEWPORT_WIDTH)
-                            / step)
-                            .ceil() as usize;
+                        // Cover the coast destination too, so rows load
+                        // before a fling reaches them.
+                        let glide = &self.games.glide;
+                        let near = glide.pos.min(glide.goal()).max(0.0);
+                        let far = glide.pos.max(glide.goal()).max(0.0);
+                        let first = (near / step).floor() as usize;
+                        let last =
+                            ((far + crate::screens::games::VIEWPORT_WIDTH) / step).ceil() as usize;
                         sorts
                             .iter()
                             .enumerate()
@@ -1812,6 +2168,10 @@ impl App {
             }
             Screen::Search => self.maybe_search(),
             Screen::Favorites => self.ensure_favorites(),
+            Screen::Recent => self.ensure_recent(),
+            Screen::Settings if self.settings.tab == SettingsTab::InGame => {
+                self.refresh_sober_settings(false);
+            }
             Screen::Details => self.ensure_details(),
             Screen::Launch => self.ensure_launch(),
             Screen::Browse => {
@@ -1891,10 +2251,6 @@ impl App {
             }
         } else if selected_type < 1000 && selected_type != 2002 {
             load_type(selected_type);
-        }
-        if self.avatar_edit.outfits_for != Some(user_id) {
-            self.avatar_edit.outfits = load_outfits(&self.paths, user_id);
-            self.avatar_edit.outfits_for = Some(user_id);
         }
     }
 
@@ -2091,48 +2447,6 @@ impl App {
         );
     }
 
-    pub fn save_current_outfit(&mut self) {
-        let Some(user_id) = self.session.as_ref().map(|session| session.user.id) else {
-            self.avatar_edit.status = Some(("Sign in to save outfits.".to_owned(), true));
-            return;
-        };
-        if self.avatar_edit.worn.is_empty() {
-            self.avatar_edit.status = Some((
-                "Choose at least one item before saving an outfit.".to_owned(),
-                true,
-            ));
-            return;
-        }
-        let name = self.avatar_edit.outfit_name.trim().to_owned();
-        let name = if name.is_empty() {
-            format!("Outfit {}", self.avatar_edit.outfits.len() + 1)
-        } else {
-            name
-        };
-        self.avatar_edit.outfits.push(SavedOutfit {
-            name: name.clone(),
-            assets: self.avatar_edit.worn.clone(),
-        });
-        self.avatar_edit.outfit_name.clear();
-        match write_outfits(&self.paths, user_id, &self.avatar_edit.outfits) {
-            Ok(()) => {
-                self.avatar_edit.status = Some((format!("Saved outfit \"{name}\"."), false));
-            }
-            Err(error) => {
-                self.avatar_edit.status = Some((format!("Could not save outfit: {error}"), true));
-            }
-        }
-    }
-
-    pub fn equip_outfit(&mut self, index: usize) {
-        let Some(outfit) = self.avatar_edit.outfits.get(index).cloned() else {
-            return;
-        };
-        self.avatar_edit.worn = outfit.assets;
-        self.avatar_edit.status = Some((format!("Equipping \"{}\"...", outfit.name), false));
-        self.queue_avatar_save();
-    }
-
     fn ensure_chat(&mut self) {
         let Some((token, owner_id)) = self
             .session
@@ -2187,11 +2501,31 @@ impl App {
                 ApiEvent::Thumbnails { ids, result } => match result {
                     Ok(urls) => {
                         self.api_status = "OK".to_owned();
+                        self.thumbnail_retry_at = None;
+                        // Icons Roblox is still rendering come back without a
+                        // URL; ask for those again a few times, then give up.
+                        let mut retry = false;
+                        for id in &ids {
+                            if urls.contains_key(id) {
+                                continue;
+                            }
+                            let attempts = self.catalog.thumbnail_attempts.entry(*id).or_insert(0);
+                            *attempts += 1;
+                            if *attempts < 3 {
+                                self.catalog.requested_thumbnails.remove(id);
+                                retry = true;
+                            }
+                        }
+                        if retry {
+                            self.thumbnail_retry_at = Some(Instant::now() + Duration::from_secs(3));
+                        }
                         self.catalog.thumbnail_urls.extend(urls);
                     }
                     Err(error) => {
                         self.api_status = format!("Thumbnail error: {}", error.user_message());
                         self.last_api_error = Some(error.detail());
+                        // Back off instead of re-sending the batch next frame.
+                        self.thumbnail_retry_at = Some(Instant::now() + Duration::from_secs(10));
                         for id in ids {
                             self.catalog.requested_thumbnails.remove(&id);
                         }
@@ -2212,8 +2546,28 @@ impl App {
                         self.details.details = crate::api::load_state_from_result(result);
                     }
                 }
-                ApiEvent::PlaceResolved { result, .. } => {
-                    self.update_status(&result);
+                ApiEvent::PlaceGame { place_id, result } => match result {
+                    Ok(game) => {
+                        // Keep the place that was actually joined so the
+                        // history entry relaunches the same experience.
+                        let mut entry = game;
+                        if entry.root_place_id == 0 {
+                            entry.root_place_id = place_id;
+                        }
+                        self.history.record(&entry);
+                    }
+                    Err(error) => {
+                        log::warn!("could not resolve place {place_id}: {}", error.detail());
+                    }
+                },
+                ApiEvent::RecentlyPlayed { user_id, result } => {
+                    if self.session.as_ref().map(|session| session.user.id) != Some(user_id) {
+                        continue;
+                    }
+                    if let Err(error) = &result {
+                        log::warn!("recently played unavailable: {}", error.detail());
+                    }
+                    self.recent.server = crate::api::load_state_from_result(result);
                 }
                 ApiEvent::Authenticated { token, result } => match result {
                     Ok(user) => {
@@ -2230,6 +2584,8 @@ impl App {
                             robux: Load::Idle,
                         };
                         let display = session.user.display().to_owned();
+                        self.history.load_for(session.user.id);
+                        self.recent.requested = false;
                         let was_on_signin = self.screen == Screen::SignIn;
                         self.api_status = "OK".to_owned();
                         self.session = Some(session);
@@ -2269,8 +2625,7 @@ impl App {
                     match result {
                         Ok(friends) => {
                             log::info!("friends loaded: {}", friends.len());
-                            let ids: Vec<u64> =
-                                friends.iter().take(100).map(|friend| friend.id).collect();
+                            let ids: Vec<u64> = friends.iter().map(|friend| friend.id).collect();
                             if let Some(session) = &mut self.session {
                                 session.friends = Load::Ready(friends);
                             }
@@ -2403,10 +2758,15 @@ impl App {
                     if self.screen == Screen::AddFriend {
                         match result {
                             Ok(()) => {
-                                self.add_friend.status = Some((
-                                    format!("Friend request sent to user {user_id}."),
-                                    false,
-                                ));
+                                let name = self
+                                    .add_friend
+                                    .target
+                                    .as_ref()
+                                    .filter(|(id, _)| *id == user_id)
+                                    .map(|(_, name)| name.clone())
+                                    .unwrap_or_else(|| format!("user {user_id}"));
+                                self.add_friend.status =
+                                    Some((format!("Friend request sent to {name}."), false));
                             }
                             Err(error) => {
                                 self.add_friend.status = Some((error.user_message(), true));
@@ -2443,7 +2803,13 @@ impl App {
                     conversation_id,
                     result,
                 } => {
-                    if self.chat.selected.as_deref() == Some(conversation_id.as_str()) {
+                    self.chat.sending = false;
+                    if self.chat.selected.as_deref() != Some(conversation_id.as_str()) {
+                        // The player switched threads while it was sending.
+                        if self.chat.status.as_ref().is_some_and(|(_, error)| !error) {
+                            self.chat.status = None;
+                        }
+                    } else {
                         match result {
                             Ok(()) => {
                                 self.chat.compose.clear();
@@ -2782,7 +3148,9 @@ impl App {
         let mut demo_actions = Vec::new();
         if let Some(demo) = &mut self.demo {
             let elapsed = demo.start.elapsed();
-            while demo.index < demo.steps.len() && elapsed >= demo.steps[demo.index].0 {
+            // One step per frame: navigation needs the layout drawn after the
+            // previous step, which matters when frames arrive slowly.
+            if demo.index < demo.steps.len() && elapsed >= demo.steps[demo.index].0 {
                 demo_actions.push(demo.steps[demo.index].1);
                 demo.index += 1;
             }
@@ -2881,6 +3249,20 @@ impl App {
             if cancel {
                 self.chat.editing = false;
             }
+        } else if ctx.egui_wants_keyboard_input() {
+            // Another text box (chat filter, add-friend name) has the
+            // keyboard. Letters must reach it, not trigger Mute or Settings.
+            let mut cancel = false;
+            ctx.input_mut(|input| {
+                cancel = input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            });
+            if cancel {
+                if let Some(id) = ctx.memory(|memory| memory.focused()) {
+                    ctx.memory_mut(|memory| memory.surrender_focus(id));
+                }
+                self.add_friend.editing = false;
+                self.add_friend.focus_requested = false;
+            }
         } else {
             actions.extend(input::keyboard_actions(ctx));
         }
@@ -2916,10 +3298,25 @@ impl App {
         if let Some(effect) = effect {
             self.music.play_sfx(effect, &self.paths, &self.config);
         }
+        if self.sidebar.is_some() {
+            // The side panel is modal: only its own list and Back work.
+            match action {
+                Action::Navigate(direction) => {
+                    self.focus.navigate(direction, &self.registry);
+                }
+                Action::Back => self.close_sidebar(),
+                _ => {}
+            }
+            return;
+        }
         match action {
             Action::Navigate(direction) => {
                 if self.screen == Screen::Settings {
                     self.adjust_setting(direction);
+                } else if self.screen == Screen::Placeholder
+                    && let Some(id) = self.avatar_adjust_target(direction)
+                {
+                    self.adjust_avatar_control(&id, direction);
                 } else if self.screen == Screen::Browse
                     && matches!(direction, Dir::Left | Dir::Right)
                     && self
@@ -2947,7 +3344,9 @@ impl App {
                 }
             }
             Action::Back => {
-                if self.screen == Screen::Browse {
+                if self.screen == Screen::Placeholder && self.avatar_edit.adjusting.is_some() {
+                    self.avatar_edit.adjusting = None;
+                } else if self.screen == Screen::Browse {
                     self.start_browse_close();
                 } else {
                     let effect = if self.screen == Screen::Details {
@@ -3035,14 +3434,28 @@ impl App {
             self.search.editing = false;
             return;
         }
+        if self.screen == Screen::Placeholder && self.avatar_edit.body_part_menu {
+            self.avatar_edit.body_part_menu = false;
+            return;
+        }
         match self.screen {
             Screen::Boot | Screen::SignIn => self.goto(Screen::Boot),
             Screen::Home | Screen::Games | Screen::Placeholder => self.open_settings(),
             Screen::Search => self.goto(self.search.return_screen),
-            Screen::Favorites => self.goto(Screen::Games),
+            Screen::Favorites => self.goto(self.favorites.from),
+            Screen::Recent => self.goto(self.recent.from),
             Screen::Details => self.goto(self.details.from),
             Screen::Settings => self.goto(self.settings.from),
-            Screen::Launch => self.goto(self.launch.from),
+            Screen::Launch => {
+                if matches!(
+                    self.launch.phase,
+                    LaunchPhase::Checking | LaunchPhase::Launching | LaunchPhase::Waiting
+                ) {
+                    self.begin_launch_cancel();
+                } else {
+                    self.goto(self.launch.from);
+                }
+            }
             Screen::Browse => self.start_browse_close(),
             Screen::Profile => self.goto(self.profile.from),
             Screen::AddFriend => self.goto(self.add_friend.from),
@@ -3053,7 +3466,11 @@ impl App {
     fn cycle_tab(&mut self, forward: bool) {
         if matches!(
             self.screen,
-            Screen::Details | Screen::Launch | Screen::Settings | Screen::Favorites
+            Screen::Details
+                | Screen::Launch
+                | Screen::Settings
+                | Screen::Favorites
+                | Screen::Recent
         ) {
             return;
         }
@@ -3082,15 +3499,16 @@ impl App {
             return;
         };
         let column_x = 96.0 + column as f32 * crate::screens::games::COLUMN_STEP;
-        let screen_x = column_x - self.games.scroll;
+        let goal = self.games.glide.goal();
+        let screen_x = column_x - goal;
         let viewport = crate::screens::games::VIEWPORT_WIDTH;
-        let mut target = self.games.scroll_target;
         if screen_x < 96.0 {
-            target = column_x - 96.0;
+            self.games.glide.glide_to(column_x - 96.0);
         } else if screen_x + crate::screens::games::COLUMN_WIDTH > 96.0 + viewport {
-            target = column_x + crate::screens::games::COLUMN_WIDTH - 96.0 - viewport;
+            self.games
+                .glide
+                .glide_to(column_x + crate::screens::games::COLUMN_WIDTH - 96.0 - viewport);
         }
-        self.games.scroll_target = target.max(0.0);
     }
 
     fn page_games(&mut self, forward: bool) {
@@ -3107,7 +3525,8 @@ impl App {
             Screen::Games => {
                 let step = crate::screens::games::COLUMN_STEP;
                 let delta = if forward { step } else { -step };
-                self.games.scroll_target = (self.games.scroll_target + delta).max(0.0);
+                let goal = self.games.glide.goal();
+                self.games.glide.glide_to(goal + delta);
             }
             _ => {}
         }
@@ -3159,18 +3578,16 @@ impl App {
             return;
         }
 
-        // Do not keep decoding/uploading frames while Sober owns the
-        // foreground. The bounded frame channel blocks ffmpeg, so the last
-        // frame stays visible and the game gets the CPU/GPU back. Losing
-        // window focus is different: the shell keeps running and only mutes
-        // its audio, so background video and music stay in sync.
-        if self.game_running() || self.screen == Screen::Launch {
-            return;
-        }
-
+        let paused = self.game_running() || self.screen == Screen::Launch;
         let Some(video) = &mut self.video else {
             return;
         };
+        // Sober gets the CPU/GPU back while a game runs; the last frame stays
+        // on screen. Losing window focus alone does not pause the video.
+        video.set_paused(paused);
+        if paused {
+            return;
+        }
         if let Some(texture) = video.poll(ctx) {
             self.background = texture;
         }
@@ -3276,6 +3693,7 @@ impl App {
             canvas.input_enabled = false;
         }
         canvas.focus_visible = self.focus_visible;
+        self.canvas_transform = (canvas.origin, canvas.scale);
         canvas.video_active = self.video.as_ref().is_some_and(|video| video.has_frame());
         canvas.video_luma = self.video.as_ref().map(|video| video.luma()).unwrap_or(0.0);
 
@@ -3285,6 +3703,7 @@ impl App {
             Screen::Home => self.show_home(&mut canvas, &background, wordmark.as_ref()),
             Screen::Games => self.show_games(&mut canvas, &background, wordmark.as_ref()),
             Screen::Favorites => self.show_favorites(&mut canvas, &background),
+            Screen::Recent => self.show_recent(&mut canvas, &background),
             Screen::Search => self.show_search(&mut canvas, &background, wordmark.as_ref()),
             Screen::Details => self.show_details(&mut canvas, &background),
             Screen::Settings => self.show_settings(&mut canvas, &background, wordmark.as_ref()),
@@ -3297,8 +3716,18 @@ impl App {
                 self.show_placeholder(&mut canvas, &background, wordmark.as_ref())
             }
         }
+        if self.sidebar.is_some() {
+            self.show_sidebar(&mut canvas);
+        }
 
         let sfx = std::mem::take(&mut canvas.sfx);
+        let pointer = canvas.ui.input(|input| input.pointer.hover_pos());
+        self.pointer_over_control = pointer.is_some_and(|pointer| {
+            canvas
+                .registry
+                .iter()
+                .any(|item| item.enabled && canvas.screen_rect(item.rect).contains(pointer))
+        });
         let (focus, registry) = canvas.finish();
         self.focus = focus;
         self.registry = registry;
@@ -3321,6 +3750,69 @@ impl App {
         if let Some(toast) = &self.toast {
             self.draw_toast(ui, toast);
         }
+        self.draw_shell_cursor(ui);
+    }
+
+    /// Replaces the system pointer with the classic Roblox arrow, switching
+    /// colour over things that can be clicked, as in game.
+    fn draw_shell_cursor(&mut self, ui: &mut egui::Ui) {
+        if !self.config.shell_classic_cursor || self.lock_input {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let Some(pointer) = ctx.input(|input| input.pointer.hover_pos()) else {
+            return;
+        };
+        let base = if self.config.classic_cursor_white {
+            crate::cursor::CursorStyle::White
+        } else {
+            crate::cursor::CursorStyle::Black
+        };
+        let style = if self.pointer_over_control {
+            base.other()
+        } else {
+            base
+        };
+        let pixels = ctx.pixels_per_point();
+        let density = (pixels * 100.0).round() as u32;
+        let texture = self
+            .shell_cursors
+            .entry((style, density))
+            .or_insert_with(|| {
+                let size = (28.0 * pixels).ceil() as u32 + 3;
+                let image = crate::cursor::arrow_image(style, size, (1.0, 1.0), pixels);
+                let pixels_rgba: Vec<Color32> = image
+                    .pixels()
+                    .map(|pixel| {
+                        Color32::from_rgba_unmultiplied(pixel[0], pixel[1], pixel[2], pixel[3])
+                    })
+                    .collect();
+                ctx.load_texture(
+                    format!("classic-cursor-{style:?}-{density}"),
+                    egui::ColorImage::new([size as usize, size as usize], pixels_rgba),
+                    egui::TextureOptions::NEAREST,
+                )
+            })
+            .clone();
+        ctx.set_cursor_icon(egui::CursorIcon::None);
+        // Whole physical pixels keep the drawn arrow as sharp as a real one.
+        let snap = |value: f32| (value * pixels).round() / pixels;
+        let size = texture.size_vec2() / pixels;
+        let min = Pos2::new(
+            snap(pointer.x) - 1.0 / pixels,
+            snap(pointer.y) - 1.0 / pixels,
+        );
+        #[allow(deprecated)]
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::new("classic-cursor"),
+        ));
+        painter.image(
+            texture.id(),
+            Rect::from_min_size(min, size),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
     }
 
     fn draw_toast(&self, ui: &mut egui::Ui, toast: &Toast) {
@@ -3337,7 +3829,88 @@ impl App {
     }
 }
 
+/// One scripted test input: move to a canvas point, turn the wheel by a
+/// number of lines (`w:dx,dy`), swipe a trackpad by points (`t:dx,dy`), or
+/// wait a frame (`-`).
+#[derive(Clone, Copy, Debug)]
+enum DemoInput {
+    Move(Pos2),
+    Wheel(Vec2),
+    Trackpad(Vec2),
+    Wait,
+}
+
+fn parse_points(text: &str) -> Vec<DemoInput> {
+    let pair = |value: &str| -> Option<Vec2> {
+        let (x, y) = value.split_once(',')?;
+        Some(Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
+    };
+    text.split(';')
+        .filter_map(|token| {
+            let token = token.trim();
+            if token == "-" {
+                Some(DemoInput::Wait)
+            } else if let Some(rest) = token.strip_prefix("w:") {
+                pair(rest).map(DemoInput::Wheel)
+            } else if let Some(rest) = token.strip_prefix("t:") {
+                pair(rest).map(DemoInput::Trackpad)
+            } else {
+                pair(token).map(|point| DemoInput::Move(point.to_pos2()))
+            }
+        })
+        .collect()
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if self.demo_pointer.is_empty() {
+            return;
+        }
+        // Only the scripted path may move the pointer during the test.
+        raw_input.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::PointerMoved(_)
+                    | egui::Event::PointerGone
+                    | egui::Event::PointerButton { .. }
+                    | egui::Event::MouseMoved(_)
+                    | egui::Event::MouseWheel { .. }
+            )
+        });
+        if self.demo_pointer_index >= self.demo_pointer.len()
+            || self.started.elapsed() < Duration::from_secs(3)
+        {
+            return;
+        }
+        let step = self.demo_pointer[self.demo_pointer_index];
+        self.demo_pointer_index += 1;
+        let (origin, scale) = self.canvas_transform;
+        let wheel = |unit, delta, source| egui::Event::MouseWheel {
+            unit,
+            delta,
+            phase: egui::TouchPhase::Move,
+            source,
+            modifiers: egui::Modifiers::default(),
+        };
+        match step {
+            DemoInput::Move(point) => raw_input.events.push(egui::Event::PointerMoved(Pos2::new(
+                origin.x + point.x * scale,
+                origin.y + point.y * scale,
+            ))),
+            DemoInput::Wheel(lines) => raw_input.events.push(wheel(
+                egui::MouseWheelUnit::Line,
+                lines,
+                egui::MouseWheelSource::Wheel,
+            )),
+            DemoInput::Trackpad(points) => raw_input.events.push(wheel(
+                egui::MouseWheelUnit::Point,
+                points,
+                egui::MouseWheelSource::Trackpad,
+            )),
+            DemoInput::Wait => {}
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_login_process();
@@ -3356,12 +3929,12 @@ impl eframe::App for App {
         self.poll_video(&ctx);
         self.handle_input(&ctx);
         self.ensure_screen_data();
-        self.poll_game_process();
+        self.poll_waiting_launch();
+        self.poll_game_process(&ctx);
+        self.refresh_presence();
         self.music.set_launching(self.screen == Screen::Launch);
         self.music.set_game_running(self.game_running());
-        // Keep the menu theme at a constant level; the old per-screen duck
-        // made it sound like the volume was glitching whenever tabs changed.
-        self.music.set_browsing(false);
+        self.music.set_ducked(self.screen == Screen::Details);
         self.music
             .update(ctx.input(|input| input.stable_dt).min(0.1));
         self.draw(ui);
@@ -3390,34 +3963,6 @@ impl eframe::App for App {
         };
         ctx.request_repaint_after(Duration::from_millis(interval));
     }
-}
-
-fn load_outfits(paths: &Paths, user_id: u64) -> Vec<SavedOutfit> {
-    let path = paths.outfits_file(user_id);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    match serde_json::from_str::<OutfitFile>(&text) {
-        Ok(file) if file.user_id == 0 || file.user_id == user_id => file.outfits,
-        Ok(_) => Vec::new(),
-        Err(error) => {
-            log::warn!("Ignoring invalid outfits file {}: {error}", path.display());
-            Vec::new()
-        }
-    }
-}
-
-fn write_outfits(paths: &Paths, user_id: u64, outfits: &[SavedOutfit]) -> Result<(), String> {
-    let path = paths.outfits_file(user_id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let file = OutfitFile {
-        user_id,
-        outfits: outfits.to_vec(),
-    };
-    let text = serde_json::to_string_pretty(&file).map_err(|error| error.to_string())?;
-    std::fs::write(&path, text).map_err(|error| error.to_string())
 }
 
 fn load_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<TextureHandle> {
@@ -3520,9 +4065,7 @@ fn flatpak_installed(id: &str) -> bool {
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
-    std::process::Command::new("xdg-open")
-        .arg(url)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("could not open {url}: {error}"))
+    let mut command = std::process::Command::new("xdg-open");
+    command.arg(url);
+    crate::util::spawn_detached(command).map_err(|error| format!("could not open {url}: {error}"))
 }

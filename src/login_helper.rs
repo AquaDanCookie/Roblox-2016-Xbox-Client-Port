@@ -92,9 +92,17 @@ pub fn run() -> i32 {
                 if token.is_empty() {
                     return;
                 }
-                if write_token(&out, &token).is_ok() {
-                    saved.set(true);
-                    gtk::main_quit();
+                match write_token(&out, &token) {
+                    Ok(()) => {
+                        saved.set(true);
+                        gtk::main_quit();
+                    }
+                    Err(error) => {
+                        // Close instead of polling forever; the shell then
+                        // reports the sign-in as not completed.
+                        eprintln!("Could not save the Roblox session: {error}");
+                        gtk::main_quit();
+                    }
                 }
             },
         );
@@ -117,8 +125,8 @@ fn write_token(path: &Path, token: &str) -> std::io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.write_all(token.as_bytes())?;
     file.sync_all()?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(())
 }

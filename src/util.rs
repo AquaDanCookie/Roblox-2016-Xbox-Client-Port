@@ -1,13 +1,48 @@
 pub fn format_count(value: u64) -> String {
-    if value >= 1_000_000_000 {
+    // Thresholds sit just below each unit so 999,960 reads "1.0M", not "1000.0K".
+    if value >= 999_950_000 {
         format!("{:.1}B", value as f64 / 1_000_000_000.0)
-    } else if value >= 1_000_000 {
+    } else if value >= 999_950 {
         format!("{:.1}M", value as f64 / 1_000_000.0)
     } else if value >= 1_000 {
         format!("{:.1}K", value as f64 / 1_000.0)
     } else {
         value.to_string()
     }
+}
+
+/// "just now", "5 minutes ago", "3 days ago" for a past Unix timestamp.
+pub fn format_ago(unix_seconds: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let elapsed = now.saturating_sub(unix_seconds);
+    let (amount, unit) = match elapsed {
+        0..60 => return "just now".to_owned(),
+        60..3_600 => (elapsed / 60, "minute"),
+        3_600..86_400 => (elapsed / 3_600, "hour"),
+        86_400..2_592_000 => (elapsed / 86_400, "day"),
+        2_592_000..31_536_000 => (elapsed / 2_592_000, "month"),
+        _ => (elapsed / 31_536_000, "year"),
+    };
+    let plural = if amount == 1 { "" } else { "s" };
+    format!("{amount} {unit}{plural} ago")
+}
+
+/// Starts a helper program and reaps it on a background thread so it does
+/// not linger as a zombie process.
+pub fn spawn_detached(mut command: std::process::Command) -> std::io::Result<()> {
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 pub fn format_number(value: u64) -> String {
@@ -114,6 +149,8 @@ mod tests {
         assert_eq!(format_count(4_842), "4.8K");
         assert_eq!(format_count(4_428_309), "4.4M");
         assert_eq!(format_count(4_528_325_764), "4.5B");
+        assert_eq!(format_count(999_960), "1.0M");
+        assert_eq!(format_count(999_949), "999.9K");
     }
 
     #[test]

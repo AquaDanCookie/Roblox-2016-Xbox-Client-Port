@@ -18,6 +18,8 @@ const GRID_TOP: f32 = 288.0;
 const ROW_STEP: f32 = CARD_H + CARD_GAP;
 const OVERFLOW_W: f32 = 132.0;
 const OVERFLOW_H: f32 = 44.0;
+/// How far one mouse wheel notch moves the category columns.
+const NOTCH_DISTANCE: f32 = 180.0;
 pub const COLUMN_STEP: f32 = COL_W + COL_GAP;
 pub const COLUMN_WIDTH: f32 = COL_W;
 pub const VIEWPORT_WIDTH: f32 = theme::CANVAS_W - COL_START * 2.0;
@@ -43,48 +45,61 @@ impl App {
             return;
         }
 
-        let favorites_rect = Rect::from_min_size(Pos2::new(1330.0, 170.0), Vec2::new(240.0, 44.0));
-        let favorites = canvas.focusable("games:favorites", favorites_rect, Sense::click());
-        let favorites_color = if favorites.focused {
-            theme::FOCUS
-        } else {
-            theme::TEXT_SECONDARY
-        };
-        let star_center = Pos2::new(favorites_rect.min.x + 24.0, favorites_rect.center().y);
-        let mut star = Vec::new();
-        for index in 0..10 {
-            let radius = if index % 2 == 0 { 11.0 } else { 5.0 };
-            let angle = -std::f32::consts::FRAC_PI_2 + index as f32 * std::f32::consts::PI / 5.0;
-            star.push(canvas.pos(
-                star_center.x + angle.cos() * radius,
-                star_center.y + angle.sin() * radius,
-            ));
+        // The nav tabs end near x=1300; the three header links share the
+        // space between there and the right safe margin.
+        let recent_rect = Rect::from_min_size(Pos2::new(1324.0, 170.0), Vec2::new(136.0, 44.0));
+        if header_link(
+            canvas,
+            "games:recent",
+            recent_rect,
+            "RECENT",
+            |canvas, center, color| {
+                // Clock face for "recently played".
+                canvas.circle_stroke(center, 11.0, egui::Stroke::new(1.6, color));
+                canvas.line(
+                    center,
+                    Pos2::new(center.x, center.y - 7.0),
+                    egui::Stroke::new(1.6, color),
+                );
+                canvas.line(
+                    center,
+                    Pos2::new(center.x + 5.0, center.y + 3.0),
+                    egui::Stroke::new(1.6, color),
+                );
+            },
+        ) {
+            self.open_recent();
+            return;
         }
-        canvas.painter.add(egui::Shape::closed_line(
-            star,
-            egui::Stroke::new(1.6, favorites_color),
-        ));
-        canvas.text(
-            Pos2::new(favorites_rect.min.x + 48.0, favorites_rect.center().y),
-            egui::Align2::LEFT_CENTER,
+
+        let favorites_rect = Rect::from_min_size(Pos2::new(1474.0, 170.0), Vec2::new(176.0, 44.0));
+        if header_link(
+            canvas,
+            "games:favorites",
+            favorites_rect,
             "FAVORITES",
-            20.0,
-            favorites_color,
-            false,
-        );
-        if favorites.focused {
-            canvas.line(
-                Pos2::new(favorites_rect.min.x + 2.0, favorites_rect.max.y),
-                Pos2::new(favorites_rect.max.x, favorites_rect.max.y),
-                egui::Stroke::new(2.0, theme::FOCUS),
-            );
-        }
-        if favorites.activated {
+            |canvas, center, color| {
+                let mut star = Vec::new();
+                for index in 0..10 {
+                    let radius = if index % 2 == 0 { 11.0 } else { 5.0 };
+                    let angle =
+                        -std::f32::consts::FRAC_PI_2 + index as f32 * std::f32::consts::PI / 5.0;
+                    star.push(canvas.pos(
+                        center.x + angle.cos() * radius,
+                        center.y + angle.sin() * radius,
+                    ));
+                }
+                canvas.painter.add(egui::Shape::closed_line(
+                    star,
+                    egui::Stroke::new(1.6, color),
+                ));
+            },
+        ) {
             self.open_favorites();
             return;
         }
 
-        let search_rect = Rect::from_min_size(Pos2::new(1600.0, 170.0), Vec2::new(220.0, 44.0));
+        let search_rect = Rect::from_min_size(Pos2::new(1664.0, 170.0), Vec2::new(160.0, 44.0));
         let search = canvas.focusable("games:search", search_rect, Sense::click());
         let search_color = if search.focused {
             theme::FOCUS
@@ -161,27 +176,14 @@ impl App {
         let viewport_w = theme::CANVAS_W - COL_START * 2.0;
         let total_w = rows.len() as f32 * COLUMN_STEP - COL_GAP;
         let max_scroll = (total_w - viewport_w).max(0.0);
-        let (scroll_x, scroll_y) = canvas
-            .ui
-            .input(|input| (input.smooth_scroll_delta.x, input.smooth_scroll_delta.y));
-        let wheel = if scroll_x.abs() > scroll_y.abs() {
-            scroll_x
-        } else {
-            scroll_y
-        };
-        self.games.scroll_target = self.games.scroll_target.clamp(0.0, max_scroll);
-        let dt = canvas.ui.input(|input| input.stable_dt).clamp(0.0, 0.05);
-        self.games.wheel_cooldown = (self.games.wheel_cooldown - dt).max(0.0);
-        if wheel != 0.0 {
-            self.games.scroll_target = (self.games.scroll_target
-                - wheel * 0.8 * self.config.game_scroll_speed.clamp(0.25, 2.0))
-            .clamp(0.0, max_scroll);
-        }
-        let follow = (1.0 - (-20.0 * dt).exp()).clamp(0.0, 1.0);
-        self.games.scroll += (self.games.scroll_target - self.games.scroll) * follow;
-        if (self.games.scroll_target - self.games.scroll).abs() < 0.05 {
-            self.games.scroll = self.games.scroll_target;
-        }
+        let dt = canvas.ui.input(|input| input.stable_dt);
+        let scroll_input = screens::scroll_input(canvas, self.config.game_scroll_speed);
+        let input = scroll_input.distance;
+        self.games.glide.nudge(
+            scroll_input.notches * NOTCH_DISTANCE * self.config.game_scroll_speed.clamp(0.25, 2.0),
+        );
+        self.games.glide.update(dt, input, max_scroll);
+        let scroll = self.games.glide.pos;
         let pointer_moved = canvas.ui.input(|input| input.pointer.delta() != Vec2::ZERO);
 
         let mut visible_games: Vec<GameSummary> = Vec::new();
@@ -195,7 +197,7 @@ impl App {
         let mut activate = None;
         let mut browse_target = None;
         for (column, sort) in rows.iter().enumerate() {
-            let x = COL_START + column as f32 * COLUMN_STEP - self.games.scroll;
+            let x = COL_START + column as f32 * COLUMN_STEP - scroll;
             let label = if sort.display_name.is_empty() {
                 "More Games".to_owned()
             } else {
@@ -292,15 +294,20 @@ impl App {
 
         if max_scroll > 0.0 {
             let track = Rect::from_min_size(Pos2::new(96.0, 1028.0), Vec2::new(1728.0, 5.0));
+            let mut thumb = self.games.glide.goal().clamp(0.0, max_scroll);
+            let before = thumb;
             screens::drag_horizontal_scrollbar(
                 canvas,
                 "games:scrollbar",
                 track,
                 total_w,
                 viewport_w,
-                &mut self.games.scroll_target,
+                &mut thumb,
                 &mut self.scroll_drag,
             );
+            if thumb != before {
+                self.games.glide.glide_to(thumb);
+            }
         }
 
         let focus_changed = self.games.last_focus.as_deref() != canvas.focus.current.as_deref();
@@ -315,14 +322,14 @@ impl App {
                     .and_then(|value| value.parse::<usize>().ok())
             {
                 let column_x = COL_START + column as f32 * COLUMN_STEP;
-                let screen_x = column_x - self.games.scroll;
-                let mut target = self.games.scroll_target;
+                let screen_x = column_x - self.games.glide.goal();
                 if screen_x < COL_START {
-                    target = column_x - COL_START;
+                    self.games.glide.glide_to(column_x - COL_START);
                 } else if screen_x + COL_W > COL_START + viewport_w {
-                    target = column_x + COL_W - COL_START - viewport_w;
+                    self.games
+                        .glide
+                        .glide_to(column_x + COL_W - COL_START - viewport_w);
                 }
-                self.games.scroll_target = target.clamp(0.0, max_scroll);
             }
             self.games.last_focus = canvas.focus.current.clone();
         }
@@ -335,7 +342,42 @@ impl App {
             self.open_details(universe_id, root_place_id, Screen::Games);
         }
     }
+}
 
+/// Icon plus label link in the Games header (Recent, Favorites).
+fn header_link(
+    canvas: &mut Canvas,
+    id: &str,
+    rect: Rect,
+    label: &str,
+    icon: impl FnOnce(&Canvas, Pos2, egui::Color32),
+) -> bool {
+    let response = canvas.focusable(id, rect, Sense::click());
+    let color = if response.focused {
+        theme::FOCUS
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    icon(canvas, Pos2::new(rect.min.x + 24.0, rect.center().y), color);
+    canvas.text(
+        Pos2::new(rect.min.x + 48.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        20.0,
+        color,
+        false,
+    );
+    if response.focused {
+        canvas.line(
+            Pos2::new(rect.min.x + 2.0, rect.max.y),
+            Pos2::new(rect.max.x, rect.max.y),
+            egui::Stroke::new(2.0, theme::FOCUS),
+        );
+    }
+    response.activated
+}
+
+impl App {
     fn draw_games_skeletons(&self, canvas: &mut Canvas, columns: usize) {
         screens::section_label(canvas, COL_START, LABEL_Y, "Loading catalog");
         for column in 0..columns {

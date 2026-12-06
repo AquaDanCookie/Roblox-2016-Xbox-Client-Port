@@ -5,8 +5,12 @@ mod auth;
 mod background;
 mod canvas;
 mod config;
+mod cursor;
 mod focus;
+mod glide;
+mod history;
 mod images;
+mod ingame;
 mod input;
 mod instance;
 mod launch;
@@ -28,9 +32,9 @@ use std::sync::Arc;
     about = "Rust reimplementation of the 2016 Roblox Xbox shell"
 )]
 struct Args {
-    /// Start on a screen: boot, signin, home, games, favorites, search, details,
-    /// settings, launch, browse, profile, chat, chatfriends, addfriend,
-    /// avatar, avatar-all, outfits, avatar-body, avatar-clothing,
+    /// Start on a screen: boot, signin, home, games, favorites, recent, search,
+    /// details, settings, launch, browse, profile, chat, chatfriends,
+    /// addfriend, avatar, avatar-all, outfits, avatar-body, avatar-clothing,
     /// avatar-accessories, avatar-animations, avatar-emotes, avatar-skin,
     /// avatar-build
     #[arg(long)]
@@ -48,7 +52,7 @@ struct Args {
     #[arg(long)]
     lock_input: bool,
 
-    /// Settings tab: account, audio, video, controls, diagnostics
+    /// Settings tab: account, audio, video, in-game, controls, diagnostics
     #[arg(long)]
     settings_tab: Option<String>,
 
@@ -76,6 +80,16 @@ struct Args {
     #[arg(long)]
     demo_settings_video: bool,
 
+    /// Replay inputs 3 s after start, 0.6 s apart, for acceptance testing.
+    /// Comma-separated: up, down, left, right, confirm, back, tabnext, tabprev
+    #[arg(long, value_name = "KEYS")]
+    demo_keys: Option<String>,
+
+    /// Move the mouse along canvas points, one per frame from 3 s after
+    /// start. Semicolon-separated x,y pairs on the 1920x1080 canvas
+    #[arg(long, value_name = "POINTS")]
+    demo_pointer: Option<String>,
+
     /// Import the existing Sober session once at startup (read-only)
     #[arg(long)]
     import_sober: bool,
@@ -87,6 +101,14 @@ struct Args {
     /// Allow more than one instance (development and capture runs)
     #[arg(long, hide = true)]
     allow_multiple: bool,
+
+    /// Remove the files this app placed in Sober's asset overlay, then exit
+    #[arg(long)]
+    reset_ingame: bool,
+
+    /// Delete the saved Roblox session from the keyring and disk, then exit
+    #[arg(long)]
+    forget_session: bool,
 }
 
 struct TeeWriter {
@@ -149,6 +171,27 @@ fn main() -> eframe::Result<()> {
     }
 
     let args = Args::parse();
+    if args.reset_ingame || args.forget_session {
+        // Used by uninstall.sh.
+        let mut status = 0;
+        if args.reset_ingame {
+            match ingame::InGame::new(&log_paths).apply(ingame::ClassicOptions::default()) {
+                Ok(report) => println!(
+                    "Removed {} file(s) from Sober's asset overlay.",
+                    report.removed
+                ),
+                Err(error) => {
+                    eprintln!("Could not reset Sober's asset overlay: {error}");
+                    status = 1;
+                }
+            }
+        }
+        if args.forget_session {
+            auth::SessionStore::new(log_paths.clone()).clear();
+            println!("Removed the saved Roblox session.");
+        }
+        std::process::exit(status);
+    }
     let startup_config = config::Config::load(&log_paths);
     let start_maximized = args.screenshot.is_none() && startup_config.window_maximized;
     let _instance = if !args.allow_multiple && args.screenshot.is_none() {
@@ -157,6 +200,14 @@ fn main() -> eframe::Result<()> {
             Some(guard) => Some(guard),
             None => {
                 eprintln!("Roblox 2016 Xbox is already running.");
+                // Launched from the app menu there is no terminal to read.
+                let mut notify = std::process::Command::new("notify-send");
+                notify.args([
+                    "--app-name=Roblox 2016 Xbox",
+                    "Roblox 2016 Xbox is already running.",
+                ]);
+                let _ = util::spawn_detached(notify);
+                std::thread::sleep(std::time::Duration::from_millis(200));
                 return Ok(());
             }
         }
@@ -168,12 +219,11 @@ fn main() -> eframe::Result<()> {
     } else {
         "roblox-2016-xbox".to_owned()
     };
-    let persistence_path = args.screenshot.as_ref().map(|_| {
-        std::path::PathBuf::from(format!(
-            "/tmp/opencode/roblox-2016-shot-{}.ron",
-            std::process::id()
-        ))
-    });
+    // Screenshot runs keep their window state out of the user's real profile.
+    let persistence_path = args
+        .screenshot
+        .as_ref()
+        .map(|_| std::env::temp_dir().join(format!("roblox-2016-shot-{}.ron", std::process::id())));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1920.0, 1080.0])
@@ -202,6 +252,8 @@ fn main() -> eframe::Result<()> {
         demo_play: args.demo_play,
         demo_search_play: args.demo_search_play,
         demo_settings_video: args.demo_settings_video,
+        demo_keys: args.demo_keys,
+        demo_pointer: args.demo_pointer,
         import_sober: args.import_sober,
         no_audio: args.no_audio,
     };

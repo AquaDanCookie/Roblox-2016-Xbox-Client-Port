@@ -18,6 +18,9 @@ pub struct FocusItem {
 #[derive(Default)]
 pub struct FocusState {
     pub current: Option<String>,
+    /// Control the mouse last hovered; it keeps its outline until the
+    /// pointer moves clearly away, instead of on/off at the exact edge.
+    pub pointer_hold: Option<String>,
 }
 
 impl FocusState {
@@ -140,6 +143,7 @@ mod tests {
         ];
         let mut focus = FocusState {
             current: Some("a".into()),
+            ..Default::default()
         };
         assert!(focus.navigate(Dir::Right, &items));
         assert_eq!(focus.current.as_deref(), Some("b"));
@@ -154,6 +158,7 @@ mod tests {
         ];
         let mut focus = FocusState {
             current: Some("a".into()),
+            ..Default::default()
         };
         assert!(focus.navigate(Dir::Down, &items));
         assert_eq!(focus.current.as_deref(), Some("b"));
@@ -163,6 +168,7 @@ mod tests {
     fn missing_focus_does_not_jump_to_the_first_item() {
         let mut focus = FocusState {
             current: Some("scrolled-row".into()),
+            ..Default::default()
         };
         focus.ensure(&[item("nav:home", 0.0, 0.0)]);
         assert!(focus.current.is_none());
@@ -175,6 +181,7 @@ mod tests {
         let items = vec![item("a", 0.0, 0.0), disabled, item("c", 240.0, 0.0)];
         let mut focus = FocusState {
             current: Some("a".into()),
+            ..Default::default()
         };
         assert!(focus.navigate(Dir::Right, &items));
         assert_eq!(focus.current.as_deref(), Some("c"));

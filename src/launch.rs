@@ -8,12 +8,29 @@ pub enum LaunchRuntime {
     None,
 }
 
-pub fn uri_for_place(place_id: u64) -> String {
-    format!("roblox://experiences/start?placeId={place_id}")
+pub fn uri_for_place(place_id: u64, game_instance: Option<&str>) -> String {
+    match game_instance.filter(|id| is_instance_id(id)) {
+        Some(id) => format!("roblox://experiences/start?placeId={place_id}&gameInstanceId={id}"),
+        None => format!("roblox://experiences/start?placeId={place_id}"),
+    }
 }
 
-pub fn spawn_launch(place_id: u64, runtime: LaunchRuntime) -> Result<Child, String> {
-    let uri = uri_for_place(place_id);
+/// Server IDs are GUIDs; anything else is dropped rather than pasted into
+/// the URI.
+fn is_instance_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() || character == '-')
+}
+
+pub fn spawn_launch(
+    place_id: u64,
+    game_instance: Option<&str>,
+    runtime: LaunchRuntime,
+) -> Result<Child, String> {
+    let uri = uri_for_place(place_id, game_instance);
     let mut command = match runtime {
         LaunchRuntime::Sober => {
             let mut command = Command::new("flatpak");
@@ -33,13 +50,10 @@ pub fn spawn_launch(place_id: u64, runtime: LaunchRuntime) -> Result<Child, Stri
         .map_err(|error| format!("Could not start the Roblox runtime: {error}"))
 }
 
-pub fn open_sober() -> Result<Child, String> {
-    Command::new("flatpak")
-        .args(["run", "org.vinegarhq.Sober"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("Could not open Sober: {error}"))
+pub fn open_sober() -> Result<(), String> {
+    let mut command = Command::new("flatpak");
+    command.args(["run", "org.vinegarhq.Sober"]);
+    crate::util::spawn_detached(command).map_err(|error| format!("Could not open Sober: {error}"))
 }
 
 pub struct LaunchLog {
@@ -136,7 +150,15 @@ mod tests {
     #[test]
     fn uri_uses_the_verified_form() {
         assert_eq!(
-            uri_for_place(189707),
+            uri_for_place(189707, None),
+            "roblox://experiences/start?placeId=189707"
+        );
+        assert_eq!(
+            uri_for_place(189707, Some("0b6a7c1e-1111-2222-3333-444455556666")),
+            "roblox://experiences/start?placeId=189707&gameInstanceId=0b6a7c1e-1111-2222-3333-444455556666"
+        );
+        assert_eq!(
+            uri_for_place(189707, Some("x&evil=1")),
             "roblox://experiences/start?placeId=189707"
         );
     }

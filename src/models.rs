@@ -295,6 +295,9 @@ pub struct Presence {
     pub last_location: String,
     pub place_id: u64,
     pub universe_id: u64,
+    /// Server instance the friend is in. Roblox only reports it when the
+    /// friend's privacy settings allow joining them.
+    pub game_id: Option<String>,
 }
 
 impl Presence {
@@ -354,6 +357,8 @@ pub struct PresenceEntry {
     pub place_id: Option<u64>,
     #[serde(rename = "universeId", default)]
     pub universe_id: Option<u64>,
+    #[serde(rename = "gameId", default)]
+    pub game_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -473,20 +478,6 @@ pub struct AvatarAssetType {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct SavedOutfit {
-    pub name: String,
-    pub assets: Vec<AvatarAsset>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct OutfitFile {
-    #[serde(default)]
-    pub user_id: u64,
-    #[serde(default)]
-    pub outfits: Vec<SavedOutfit>,
-}
-
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct FavoriteCreator {
     #[serde(default)]
@@ -515,6 +506,8 @@ pub struct FavoriteGameEntry {
 pub struct FavoritesResponse {
     #[serde(default)]
     pub data: Vec<FavoriteGameEntry>,
+    #[serde(rename = "nextPageCursor", default)]
+    pub next_page_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]

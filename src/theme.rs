@@ -22,8 +22,29 @@ pub const NEGATIVE: Color32 = Color32::from_rgb(201, 106, 114);
 
 pub const CANVAS_W: f32 = 1920.0;
 pub const CANVAS_H: f32 = 1080.0;
-pub const SAFE_X: f32 = 64.0;
+/// Left and right margin measured from the 2016 captures (wordmark at x=99,
+/// grids ending at x=1821).
+pub const SAFE_X: f32 = 100.0;
 pub const PROMPT_Y: f32 = 1002.0;
+
+/// Pop-ups, side panels and page slides in the 2016 console scripts tween
+/// over 0.3 s with quad in-out easing.
+pub const POPUP_SECONDS: f32 = 0.3;
+
+/// Quad in-out easing for `t` in 0..=1.
+pub fn ease_quad_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        2.0 * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
+    }
+}
+
+/// Progress of a pop-up animation that started at `start`, eased.
+pub fn popup_progress(start: std::time::Instant) -> f32 {
+    ease_quad_in_out(start.elapsed().as_secs_f32() / POPUP_SECONDS)
+}
 
 pub fn panel(alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(18, 30, 36, alpha)
@@ -155,6 +176,10 @@ pub fn configure_egui(ctx: &egui::Context) {
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     style.spacing.item_spacing = egui::vec2(10.0, 10.0);
     style.spacing.button_padding = egui::vec2(14.0, 8.0);
+    // Hover only counts inside a control. egui's default also hovers the
+    // nearest control within a few points of the pointer, which made the
+    // selection outline blink on and off along the edges.
+    style.interaction.interact_radius = 0.0;
     style.animation_time = 0.12;
     style.text_styles = [
         (

@@ -22,6 +22,7 @@ impl App {
             Screen::Home => "Home",
             Screen::Games => "Games",
             Screen::Favorites => "Favorites",
+            Screen::Recent => "Recent",
             Screen::Search => "Search",
             Screen::Browse => "Browse",
             _ => "Back",
@@ -284,7 +285,7 @@ impl App {
         }
 
         let play = Rect::from_min_size(Pos2::new(156.0, 952.0), Vec2::new(232.0, 80.0));
-        let favorite = Rect::from_min_size(Pos2::new(400.0, 952.0), Vec2::new(220.0, 80.0));
+        let favorite = Rect::from_min_size(Pos2::new(412.0, 952.0), Vec2::new(220.0, 80.0));
 
         let play_clicked =
             screens::button(canvas, "details:play", play, "Play", ButtonKind::Play, true);
@@ -311,7 +312,15 @@ impl App {
             if matches!(canvas.sfx.last(), Some(Sfx::Select)) {
                 canvas.sfx.pop();
             }
-            self.open_launch(title, bundle.details.root_place_id, Screen::Details);
+            self.open_launch(
+                crate::app::LaunchTarget {
+                    name: title,
+                    place_id: bundle.details.root_place_id,
+                    universe_id: bundle.details.id,
+                    game_instance: None,
+                },
+                Screen::Details,
+            );
         }
     }
 
@@ -401,10 +410,7 @@ impl App {
             Vec2::new(1500.0, 800.0),
         );
         canvas.rect_filled(image_rect, 0, theme::PANEL_SOLID);
-        let progress = slide_started
-            .map(|start| (start.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0))
-            .unwrap_or(1.0);
-        let ease = 1.0 - (1.0 - progress).powi(3);
+        let ease = slide_started.map(theme::popup_progress).unwrap_or(1.0);
         let direction = if slide_forward { 1.0 } else { -1.0 };
         let current_offset = direction * 1500.0 * (1.0 - ease);
         let previous_offset = -direction * 1500.0 * ease;
