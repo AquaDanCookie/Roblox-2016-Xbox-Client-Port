@@ -142,7 +142,6 @@ impl Drop for VideoBackground {
 /// that repaints slowly drops frames instead of slowing the video down.
 fn read_frames(mut stdout: impl Read, width: usize, height: usize, shared: &Shared) {
     let frame_time = Duration::from_secs(1) / FPS;
-    let mut frame = vec![0u8; width * height * 4];
     let mut clock = Instant::now();
     let mut shown: u32 = 0;
     while !shared.stop.load(Ordering::Relaxed) {
@@ -152,29 +151,20 @@ fn read_frames(mut stdout: impl Read, width: usize, height: usize, shared: &Shar
             shown = 0;
             continue;
         }
-        if stdout.read_exact(&mut frame).is_err() {
+        // ffmpeg writes opaque RGBA, which is already Color32's memory
+        // layout, so frames are read straight into the image with no
+        // per-pixel conversion.
+        let mut pixels = vec![Color32::BLACK; width * height];
+        if stdout
+            .read_exact(bytemuck::cast_slice_mut(&mut pixels))
+            .is_err()
+        {
             if !shared.stop.load(Ordering::Relaxed) {
                 shared.ended.store(true, Ordering::Relaxed);
             }
             return;
         }
-
-        let mut sum = 0.0f32;
-        let mut count = 0.0f32;
-        let mut pixels = Vec::with_capacity(width * height);
-        for (index, pixel) in frame.as_chunks::<4>().0.iter().enumerate() {
-            if index % 64 == 0 {
-                sum +=
-                    0.2126 * pixel[0] as f32 + 0.7152 * pixel[1] as f32 + 0.0722 * pixel[2] as f32;
-                count += 1.0;
-            }
-            pixels.push(Color32::from_rgb(pixel[0], pixel[1], pixel[2]));
-        }
-        let luma = if count > 0.0 {
-            (sum / count / 255.0).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let luma = average_luma(&pixels);
         if let Ok(mut slot) = shared.latest.lock() {
             *slot = Some((ColorImage::new([width, height], pixels), luma));
         }
@@ -190,6 +180,23 @@ fn read_frames(mut stdout: impl Read, width: usize, height: usize, shared: &Shar
             clock = now;
             shown = 0;
         }
+    }
+}
+
+/// Brightness of a frame from a sparse sample of its pixels, 0 to 1.
+fn average_luma(pixels: &[Color32]) -> f32 {
+    let (sum, count) = pixels
+        .iter()
+        .step_by(97)
+        .fold((0.0f32, 0u32), |(sum, count), pixel| {
+            let value =
+                0.2126 * pixel.r() as f32 + 0.7152 * pixel.g() as f32 + 0.0722 * pixel.b() as f32;
+            (sum + value, count + 1)
+        });
+    if count == 0 {
+        0.0
+    } else {
+        (sum / count as f32 / 255.0).clamp(0.0, 1.0)
     }
 }
 

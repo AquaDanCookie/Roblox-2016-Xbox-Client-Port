@@ -249,8 +249,10 @@ impl Paths {
     }
 
     pub fn background_video_file(&self) -> Option<PathBuf> {
-        // The 4K master looks best; the others are lower-resolution copies.
+        // The 1440p copy is the 4K master scaled down ahead of time: it looks
+        // the same at the 1440p decode cap and costs far less CPU to play.
         let preferred = [
+            "menu_1440p.mp4",
             "menu_4k.webm",
             "menu.mp4",
             "menu.webm",

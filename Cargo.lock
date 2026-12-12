@@ -4299,8 +4299,9 @@ dependencies = [
 
 [[package]]
 name = "roblox-2016-xbox"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
+ "bytemuck",
  "clap",
  "directories",
  "eframe",
