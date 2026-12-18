@@ -242,7 +242,7 @@ To check controller navigation without a controller, `--demo-keys` replays input
 - Gamepad support is implemented but has not been tested on physical hardware.
 - Voice chat, Xbox Live party features, purchases (including game passes and private servers), trades, and the 3D avatar editor are not implemented.
 - The project has been tested on one Linux setup (CachyOS, KDE Wayland, NVIDIA). Other compositors, GPUs, and distributions may need adjustments.
-- The screenshots show no account or friend data. The Servers screenshot was taken signed out, so it shows placeholder figures; signed in, the rows show the players' faces.
+- The screenshots show no account or friend data. Player faces in the Servers screenshot are anonymous avatars from public servers; signed out, the rows show placeholder figures instead.
 
 ## Legal and asset notice
 
