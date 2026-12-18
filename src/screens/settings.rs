@@ -695,27 +695,36 @@ impl App {
         }
 
         subheading(canvas, right, top + 56.0, "Sober");
+        let return_to_shell = self.return_to_shell();
+        let row = toggle(
+            canvas,
+            "settings:close-on-leave",
+            right,
+            top + 100.0,
+            column,
+            "Return to this shell when I leave a game",
+            Some(
+                "Sober closes when you leave a game started here, and the menu comes back. Opening Sober by itself keeps its own setting.",
+            ),
+            return_to_shell,
+        );
+        if row.activated {
+            self.config.return_to_shell = Some(!return_to_shell);
+            self.config.save(&self.paths);
+            self.toast_silent(if self.game_running() {
+                "Saved. Applies to the next game you start here."
+            } else {
+                "Saved. Applies to games you start here."
+            });
+        }
+        let sober_top = row.next;
         match self.sober_settings.clone() {
             Some(Ok(sober)) => {
                 let row = toggle(
                     canvas,
-                    "settings:close-on-leave",
-                    right,
-                    top + 100.0,
-                    column,
-                    "Return to this shell when I leave a game",
-                    Some("Sober closes when you leave, and the menu comes back."),
-                    sober.close_on_leave,
-                );
-                if row.activated {
-                    let result = self.ingame.set_close_on_leave(!sober.close_on_leave);
-                    self.finish_sober_change(result);
-                }
-                let row = toggle(
-                    canvas,
                     "settings:console-ui",
                     right,
-                    row.next,
+                    sober_top,
                     column,
                     "Console (Xbox) in-game menus",
                     Some(
@@ -748,12 +757,12 @@ impl App {
                     right,
                     row.next - ROW_PAD + 6.0,
                     column,
-                    "Changes here edit Sober's config.json and keep a backup next to it. Restart Sober to see them.",
+                    "These two edit Sober's config.json and keep a backup next to it. Restart Sober to see them.",
                 );
             }
             Some(Err(error)) => {
                 canvas.text(
-                    Pos2::new(right, top + 110.0),
+                    Pos2::new(right, sober_top + 10.0),
                     Align2::LEFT_CENTER,
                     error,
                     17.0,
@@ -763,7 +772,7 @@ impl App {
             }
             None => {
                 canvas.text(
-                    Pos2::new(right, top + 110.0),
+                    Pos2::new(right, sober_top + 10.0),
                     Align2::LEFT_CENTER,
                     "Reading Sober's settings...",
                     17.0,

@@ -8,15 +8,28 @@ pub enum LaunchRuntime {
     None,
 }
 
-pub fn uri_for_place(place_id: u64, game_instance: Option<&str>) -> String {
-    match game_instance.filter(|id| is_instance_id(id)) {
+/// Where to join: a specific server, a private server, or any server of
+/// the place.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JoinTarget<'a> {
+    pub game_instance: Option<&'a str>,
+    pub access_code: Option<&'a str>,
+}
+
+pub fn uri_for_place(place_id: u64, target: JoinTarget<'_>) -> String {
+    // A private server's access code wins: its game instance is not
+    // joinable on its own.
+    if let Some(code) = target.access_code.filter(|code| is_instance_id(code)) {
+        return format!("roblox://experiences/start?placeId={place_id}&accessCode={code}");
+    }
+    match target.game_instance.filter(|id| is_instance_id(id)) {
         Some(id) => format!("roblox://experiences/start?placeId={place_id}&gameInstanceId={id}"),
         None => format!("roblox://experiences/start?placeId={place_id}"),
     }
 }
 
-/// Server IDs are GUIDs; anything else is dropped rather than pasted into
-/// the URI.
+/// Server IDs and private server access codes are GUIDs; anything else is
+/// dropped rather than pasted into the URI.
 fn is_instance_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -27,10 +40,10 @@ fn is_instance_id(id: &str) -> bool {
 
 pub fn spawn_launch(
     place_id: u64,
-    game_instance: Option<&str>,
+    target: JoinTarget<'_>,
     runtime: LaunchRuntime,
 ) -> Result<Child, String> {
-    let uri = uri_for_place(place_id, game_instance);
+    let uri = uri_for_place(place_id, target);
     let mut command = match runtime {
         LaunchRuntime::Sober => {
             let mut command = Command::new("flatpak");
@@ -149,16 +162,45 @@ mod tests {
 
     #[test]
     fn uri_uses_the_verified_form() {
+        let instance = |id| JoinTarget {
+            game_instance: Some(id),
+            access_code: None,
+        };
         assert_eq!(
-            uri_for_place(189707, None),
+            uri_for_place(189707, JoinTarget::default()),
             "roblox://experiences/start?placeId=189707"
         );
         assert_eq!(
-            uri_for_place(189707, Some("0b6a7c1e-1111-2222-3333-444455556666")),
+            uri_for_place(189707, instance("0b6a7c1e-1111-2222-3333-444455556666")),
             "roblox://experiences/start?placeId=189707&gameInstanceId=0b6a7c1e-1111-2222-3333-444455556666"
         );
         assert_eq!(
-            uri_for_place(189707, Some("x&evil=1")),
+            uri_for_place(189707, instance("x&evil=1")),
+            "roblox://experiences/start?placeId=189707"
+        );
+    }
+
+    #[test]
+    fn private_servers_join_by_access_code() {
+        let code = "9f1c2d3e-aaaa-bbbb-cccc-0123456789ab";
+        assert_eq!(
+            uri_for_place(
+                189707,
+                JoinTarget {
+                    game_instance: Some("0b6a7c1e-1111-2222-3333-444455556666"),
+                    access_code: Some(code),
+                }
+            ),
+            format!("roblox://experiences/start?placeId=189707&accessCode={code}")
+        );
+        assert_eq!(
+            uri_for_place(
+                189707,
+                JoinTarget {
+                    game_instance: None,
+                    access_code: Some("bad&code"),
+                }
+            ),
             "roblox://experiences/start?placeId=189707"
         );
     }

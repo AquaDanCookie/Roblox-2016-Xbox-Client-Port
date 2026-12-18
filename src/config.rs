@@ -36,6 +36,11 @@ pub struct Config {
     pub classic_font: bool,
     #[serde(default)]
     pub overlay_user_files: bool,
+    /// Close Sober when leaving a game started from this shell. Only
+    /// applied to shell launches; `None` until the old setting, which was
+    /// written straight into Sober's config, has been moved here.
+    #[serde(default)]
+    pub return_to_shell: Option<bool>,
 }
 
 fn default_volume() -> f32 {
@@ -68,6 +73,7 @@ impl Default for Config {
             shell_classic_cursor: false,
             classic_font: false,
             overlay_user_files: false,
+            return_to_shell: None,
         }
     }
 }

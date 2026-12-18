@@ -80,6 +80,9 @@ pub struct App {
     pub recent: RecentState,
     pub history: PlayHistory,
     pub ingame: InGame,
+    /// False for screenshot runs, which must not touch Sober's config while
+    /// the real shell may have a game running.
+    manages_sober_config: bool,
     pub sober_settings: Option<Result<SoberSettings, String>>,
     pub sober_settings_read: Option<Instant>,
     pub overlay_file_count: usize,
@@ -288,6 +291,8 @@ pub struct LaunchTarget {
     /// 0 when only the place is known; it is resolved for the play history.
     pub universe_id: u64,
     pub game_instance: Option<String>,
+    /// A private server's access code, when joining one.
+    pub access_code: Option<String>,
 }
 
 impl LaunchTarget {
@@ -297,6 +302,7 @@ impl LaunchTarget {
             place_id: game.root_place_id,
             universe_id: game.universe_id,
             game_instance: None,
+            access_code: None,
         }
     }
 }
@@ -351,10 +357,20 @@ pub struct DetailsState {
     pub root_place_id: u64,
     pub details: Load<DetailsBundle>,
     pub requested: bool,
+    /// Whether the last request carried the session token.
+    pub fetched_signed_in: bool,
     pub from: Screen,
     pub focus_play: bool,
     pub scroll: f32,
+    /// Vertical scroll of the whole page, which reveals the Store,
+    /// Information and Social Media sections below the Play button.
+    pub page_scroll: f32,
+    pub page_scroll_target: f32,
+    /// Height of the page as last drawn, for clamping the scroll.
+    pub page_height: f32,
     pub lightbox: Option<LightboxState>,
+    /// Servers, store, maturity, developer or social link popup.
+    pub popup: Option<crate::screens::details_popups::DetailsPopup>,
 }
 
 pub struct SettingsState {
@@ -644,6 +660,7 @@ pub struct LaunchState {
     pub root_place_id: u64,
     pub universe_id: u64,
     pub game_instance: Option<String>,
+    pub access_code: Option<String>,
     pub started: Instant,
     pub from: Screen,
     pub phase: LaunchPhase,
@@ -757,6 +774,7 @@ impl App {
         let mut history = PlayHistory::new(paths.history_dir());
         history.load_for(0);
         let ingame = InGame::new(&paths);
+        let manages_sober_config = options.screenshot.is_none();
 
         let mut app = Self {
             paths,
@@ -803,6 +821,7 @@ impl App {
             },
             history,
             ingame,
+            manages_sober_config,
             sober_settings: None,
             sober_settings_read: None,
             overlay_file_count: 0,
@@ -830,10 +849,15 @@ impl App {
                 root_place_id: 0,
                 details: Load::Idle,
                 requested: false,
+                fetched_signed_in: false,
                 from: Screen::Home,
                 focus_play: true,
                 scroll: 0.0,
+                page_scroll: 0.0,
+                page_scroll_target: 0.0,
+                page_height: 0.0,
                 lightbox: None,
+                popup: None,
             },
             settings: SettingsState {
                 tab: initial_settings_tab,
@@ -919,6 +943,7 @@ impl App {
                 root_place_id: 0,
                 universe_id: 0,
                 game_instance: None,
+                access_code: None,
                 started: Instant::now(),
                 from: Screen::Details,
                 phase: LaunchPhase::Checking,
@@ -977,6 +1002,7 @@ impl App {
             },
             started: Instant::now(),
         };
+        app.prepare_close_on_leave();
         app.apply_start_options(options);
         if import_sober {
             app.start_sober_import();
@@ -1123,6 +1149,7 @@ impl App {
                         place_id: 189707,
                         universe_id: 65241,
                         game_instance: None,
+                        access_code: None,
                     },
                     Screen::Details,
                 );
@@ -1171,6 +1198,7 @@ impl App {
         self.scroll_drag = None;
         if screen != Screen::Details {
             self.details.lightbox = None;
+            self.details.popup = None;
         }
         self.focus.clear();
         self.registry.clear();
@@ -1354,10 +1382,15 @@ impl App {
             root_place_id,
             details: Load::Idle,
             requested: false,
+            fetched_signed_in: false,
             from,
             focus_play: true,
             scroll: 0.0,
+            page_scroll: 0.0,
+            page_scroll_target: 0.0,
+            page_height: 0.0,
             lightbox: None,
+            popup: None,
         };
         self.goto(Screen::Details);
     }
@@ -1448,6 +1481,7 @@ impl App {
                 .unwrap_or(place_id),
             universe_id: presence.map(|presence| presence.universe_id).unwrap_or(0),
             game_instance: presence.and_then(|presence| presence.game_id.clone()),
+            access_code: None,
         }
     }
 
@@ -1518,6 +1552,7 @@ impl App {
             root_place_id: target.place_id,
             universe_id: target.universe_id,
             game_instance: target.game_instance,
+            access_code: target.access_code,
             started: Instant::now(),
             from,
             phase: LaunchPhase::Checking,
@@ -1739,9 +1774,18 @@ impl App {
             self.launch.root_place_id,
             runtime
         );
-        // Sober reads the overlay when it starts, so sync it right before.
+        // Sober reads the overlay and its config when it starts, so sync
+        // them right before. close_on_leave goes back to Sober's own value
+        // when this game ends.
         if runtime == LaunchRuntime::Sober {
             self.apply_classic_overlay(false);
+            if self.manages_sober_config
+                && let Err(error) = self
+                    .ingame
+                    .apply_close_on_leave_for_launch(self.return_to_shell())
+            {
+                log::warn!("Could not set Sober's close_on_leave for this launch: {error}");
+            }
         }
         let log = LaunchLog::snapshot(&self.paths.sober_log_dir());
         self.launch.log_path = Some(log.path().to_path_buf());
@@ -1749,7 +1793,10 @@ impl App {
 
         match launch::spawn_launch(
             self.launch.root_place_id,
-            self.launch.game_instance.as_deref(),
+            launch::JoinTarget {
+                game_instance: self.launch.game_instance.as_deref(),
+                access_code: self.launch.access_code.as_deref(),
+            },
             runtime,
         ) {
             Ok(child) => {
@@ -1782,6 +1829,7 @@ impl App {
             return;
         };
         self.launch.child = None;
+        self.restore_sober_close_on_leave();
         if !success
             && matches!(
                 self.launch.phase,
@@ -1872,6 +1920,54 @@ impl App {
         }
     }
 
+    /// "Return to this shell when I leave a game". Only games started from
+    /// the shell use it; Sober started by itself keeps its own setting.
+    pub fn return_to_shell(&self) -> bool {
+        self.config.return_to_shell.unwrap_or(true)
+    }
+
+    fn restore_sober_close_on_leave(&self) {
+        if !self.manages_sober_config {
+            return;
+        }
+        match self.ingame.restore_close_on_leave() {
+            Ok(true) => log::info!("restored Sober's own close_on_leave"),
+            Ok(false) => {}
+            Err(error) => log::warn!("Could not restore Sober's close_on_leave: {error}"),
+        }
+    }
+
+    /// Runs at startup. Puts back Sober's `close_on_leave` if the shell
+    /// quit without restoring it, and moves the old toggle, which earlier
+    /// versions wrote straight into Sober's config for every launch, into
+    /// the shell's own config.
+    fn prepare_close_on_leave(&mut self) {
+        if !self.manages_sober_config {
+            return;
+        }
+        self.restore_sober_close_on_leave();
+        if self.config.return_to_shell.is_some() {
+            return;
+        }
+        let shown = self
+            .ingame
+            .sober_settings()
+            .map(|settings| settings.close_on_leave)
+            .unwrap_or(true);
+        if let Some(before) = self.ingame.close_on_leave_before_shell()
+            && before.unwrap_or(true) != shown
+        {
+            match self.ingame.reset_close_on_leave(before) {
+                Ok(()) => log::info!(
+                    "gave Sober back its own close_on_leave ({before:?}); the shell now sets it only for its launches"
+                ),
+                Err(error) => log::warn!("Could not give Sober back its close_on_leave: {error}"),
+            }
+        }
+        self.config.return_to_shell = Some(shown);
+        self.config.save(&self.paths);
+    }
+
     pub fn refresh_sober_settings(&mut self, force: bool) {
         let stale = self
             .sober_settings_read
@@ -1896,6 +1992,7 @@ impl App {
         }
         if failed {
             self.launch.child = None;
+            self.restore_sober_close_on_leave();
             self.launch.phase = LaunchPhase::Failed;
             self.launch.message = Some(
                 "Sober exited before the join was confirmed. Check that Sober is installed and signed in."
@@ -1905,6 +2002,7 @@ impl App {
         }
         if exited {
             self.launch.child = None;
+            self.restore_sober_close_on_leave();
         }
 
         let joined = self
@@ -2080,12 +2178,28 @@ impl App {
     }
 
     pub fn ensure_details(&mut self) {
+        let token = self
+            .session
+            .as_ref()
+            .map(|session| session.token.expose_secret().to_owned());
         if !self.details.requested && self.details.universe_id > 0 {
             self.details.requested = true;
+            self.details.fetched_signed_in = token.is_some();
             self.details.details = Load::Loading;
             self.api_status = "Loading experience".to_owned();
             self.api
-                .load_details(self.details.universe_id, self.api_tx.clone());
+                .load_details(self.details.universe_id, token, self.api_tx.clone());
+        } else if self.details.requested
+            && !self.details.fetched_signed_in
+            && token.is_some()
+            && self.details.details.ready().is_some()
+        {
+            // The session was restored after the page loaded. Fetch again
+            // for the signed-in rows (maturity, voice, camera, social
+            // links), keeping the current page on screen meanwhile.
+            self.details.fetched_signed_in = true;
+            self.api
+                .load_details(self.details.universe_id, token, self.api_tx.clone());
         }
         self.ensure_favorite_status(self.details.universe_id);
     }
@@ -2546,6 +2660,13 @@ impl App {
                         self.details.details = crate::api::load_state_from_result(result);
                     }
                 }
+                ApiEvent::Servers {
+                    place_id,
+                    kind,
+                    append,
+                    result,
+                } => self.receive_servers(place_id, kind, append, result),
+                ApiEvent::Group { group_id, result } => self.receive_group(group_id, result),
                 ApiEvent::PlaceGame { place_id, result } => match result {
                     Ok(game) => {
                         // Keep the place that was actually joined so the
@@ -3349,7 +3470,7 @@ impl App {
                 } else if self.screen == Screen::Browse {
                     self.start_browse_close();
                 } else {
-                    let effect = if self.screen == Screen::Details {
+                    let effect = if self.screen == Screen::Details && self.details.popup.is_none() {
                         Sfx::SlideOut
                     } else {
                         Sfx::Back
@@ -3367,6 +3488,11 @@ impl App {
                 if !self.search.editing {
                     self.open_search();
                 }
+            }
+            Action::TabPrev | Action::TabNext | Action::PagePrev | Action::PageNext
+                if self.screen == Screen::Details && self.details.popup.is_some() =>
+            {
+                self.details_popup_shoulder(action);
             }
             Action::TabPrev => self.cycle_tab(false),
             Action::TabNext => self.cycle_tab(true),
@@ -3436,6 +3562,10 @@ impl App {
         }
         if self.screen == Screen::Placeholder && self.avatar_edit.body_part_menu {
             self.avatar_edit.body_part_menu = false;
+            return;
+        }
+        if self.screen == Screen::Details && self.details.popup.is_some() {
+            self.close_details_popup();
             return;
         }
         match self.screen {
@@ -3859,6 +3989,14 @@ fn parse_points(text: &str) -> Vec<DemoInput> {
             }
         })
         .collect()
+}
+
+impl Drop for App {
+    /// With the shell gone there is nothing to return to, so Sober gets its
+    /// own close_on_leave back even while a game is still running.
+    fn drop(&mut self) {
+        self.restore_sober_close_on_leave();
+    }
 }
 
 impl eframe::App for App {

@@ -175,7 +175,12 @@ fn main() -> eframe::Result<()> {
         // Used by uninstall.sh.
         let mut status = 0;
         if args.reset_ingame {
-            match ingame::InGame::new(&log_paths).apply(ingame::ClassicOptions::default()) {
+            let ingame = ingame::InGame::new(&log_paths);
+            if let Err(error) = ingame.restore_close_on_leave() {
+                eprintln!("Could not restore Sober's close_on_leave: {error}");
+                status = 1;
+            }
+            match ingame.apply(ingame::ClassicOptions::default()) {
                 Ok(report) => println!(
                     "Removed {} file(s) from Sober's asset overlay.",
                     report.removed

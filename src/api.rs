@@ -9,13 +9,16 @@ use tokio::runtime::{Handle, Runtime};
 
 use crate::models::{
     AssetThumbnail, AssetThumbnailsResponse, AuthenticatedUser, AvatarBundle, AvatarBundlesBundle,
-    AvatarDetails, BodyColors, ChatConversation, ChatMessage, CountResponse, CurrencyResponse,
-    DetailsBundle, FavoriteGameEntry, FavoritesResponse, Friend, FriendsResponse, GameDetails,
-    GameFavoriteResponse, GameSummary, GamesResponse, InventoryBundle, InventoryItem,
-    InventoryResponse, Load, MediaItem, MediaResponse, PlaceUniverseResponse, PlatformOutfit,
-    PlatformOutfitsBundle, Presence, PresenceResponse, ProfileBundle, PublicProfile, RawSort,
-    SearchResponse, SortContentResponse, SortIdsResponse, SortInfo, SortsResponse, UsersResponse,
-    Votes, VotesResponse,
+    AvatarDetails, BatchThumbnailsResponse, BodyColors, ChatConversation, ChatMessage,
+    CountResponse, CurrencyResponse, DetailsBundle, FavoriteGameEntry, FavoritesResponse, Friend,
+    FriendsResponse, GameDetails, GameFavoriteResponse, GamePass, GamePassEntry,
+    GamePassesResponse, GameSummary, GamesResponse, GroupBundle, GroupGamesResponse, GroupResponse,
+    InventoryBundle, InventoryItem, InventoryResponse, Load, MediaItem, MediaResponse,
+    PlaceUniverseResponse, PlatformOutfit, PlatformOutfitsBundle, Presence, PresenceResponse,
+    PrivateServersResponse, ProfileBundle, PublicProfile, RawSort, SearchResponse, ServerJoin,
+    ServerKind, ServerPage, ServerPlayer, ServerRow, ServersResponse, SocialLink,
+    SocialLinksResponse, SortContentResponse, SortIdsResponse, SortInfo, SortsResponse,
+    UsersResponse, VoiceSettingsResponse, Votes, VotesResponse,
 };
 
 const USER_AGENT: &str = "rbx2016/0.1 (Linux; Wayland; local fan build)";
@@ -167,6 +170,18 @@ pub enum ApiEvent {
     SoberAccount {
         result: Result<AuthenticatedUser, ApiError>,
     },
+    Servers {
+        place_id: u64,
+        kind: ServerKind,
+        /// Set for "Load more": the page extends the list instead of
+        /// replacing it.
+        append: bool,
+        result: Result<ServerPage, ApiError>,
+    },
+    Group {
+        group_id: u64,
+        result: Result<GroupBundle, ApiError>,
+    },
 }
 
 impl Api {
@@ -235,14 +250,52 @@ impl Api {
         });
     }
 
-    pub fn load_details(&self, universe_id: u64, tx: std::sync::mpsc::Sender<ApiEvent>) {
+    /// `token` is optional: content maturity, voice/camera support and social
+    /// links need a signed-in session; everything else is public.
+    pub fn load_details(
+        &self,
+        universe_id: u64,
+        token: Option<String>,
+        tx: std::sync::mpsc::Sender<ApiEvent>,
+    ) {
         let client = self.client.clone();
+        let session = self.session_id.to_string();
         self.spawn(async move {
-            let result = fetch_details(&client, universe_id).await;
+            let result = fetch_details(&client, &session, universe_id, token.as_deref()).await;
             let _ = tx.send(ApiEvent::Details {
                 universe_id,
                 result,
             });
+        });
+    }
+
+    pub fn load_servers(
+        &self,
+        place_id: u64,
+        kind: ServerKind,
+        cursor: Option<String>,
+        token: Option<String>,
+        tx: std::sync::mpsc::Sender<ApiEvent>,
+    ) {
+        let client = self.client.clone();
+        self.spawn(async move {
+            let append = cursor.is_some();
+            let result =
+                fetch_servers(&client, place_id, kind, cursor.as_deref(), token.as_deref()).await;
+            let _ = tx.send(ApiEvent::Servers {
+                place_id,
+                kind,
+                append,
+                result,
+            });
+        });
+    }
+
+    pub fn load_group(&self, group_id: u64, tx: std::sync::mpsc::Sender<ApiEvent>) {
+        let client = self.client.clone();
+        self.spawn(async move {
+            let result = fetch_group(&client, group_id).await;
+            let _ = tx.send(ApiEvent::Group { group_id, result });
         });
     }
 
@@ -797,14 +850,19 @@ async fn fetch_asset_icon_urls(client: &Client, ids: &[u64]) -> HashMap<u64, Str
     result
 }
 
-async fn fetch_details(client: &Client, universe_id: u64) -> Result<DetailsBundle, ApiError> {
+async fn fetch_details(
+    client: &Client,
+    session: &str,
+    universe_id: u64,
+    token: Option<&str>,
+) -> Result<DetailsBundle, ApiError> {
     let id = universe_id.to_string();
     let details_query = [("universeIds", id.clone())];
     let votes_query = [("universeIds", id.clone())];
     let media_url = format!("https://games.roblox.com/v2/games/{universe_id}/media");
     let empty_query: [(&str, String); 0] = [];
     let icon_ids = [universe_id];
-    let (details_res, votes_res, media_res, icons_res) = tokio::join!(
+    let (details_res, votes_res, media_res, icons_res, passes, extras) = tokio::join!(
         get_json::<GamesResponse>(client, "https://games.roblox.com/v1/games", &details_query,),
         get_json::<VotesResponse>(
             client,
@@ -813,6 +871,8 @@ async fn fetch_details(client: &Client, universe_id: u64) -> Result<DetailsBundl
         ),
         get_json::<MediaResponse>(client, &media_url, &empty_query),
         fetch_icons(client, &icon_ids),
+        fetch_game_passes(client, universe_id, token),
+        fetch_signed_in_extras(client, universe_id, token),
     );
 
     let details: GameDetails =
@@ -885,12 +945,554 @@ async fn fetch_details(client: &Client, universe_id: u64) -> Result<DetailsBundl
         }
     };
 
+    let passes = passes.unwrap_or_else(|error| {
+        warnings.push(format!("Store unavailable: {}", error.user_message()));
+        Vec::new()
+    });
+
+    // Signed out (or if the guidelines service fails), the search index
+    // still carries the maturity label for the experience.
+    let maturity = match extras.maturity {
+        Some(maturity) => Some(maturity),
+        None => fetch_search_maturity(client, session, &details.name, universe_id).await,
+    };
+
     Ok(DetailsBundle {
         details,
         votes,
         thumbnail_url,
         media,
         warnings,
+        passes,
+        social_links: extras.social_links,
+        maturity,
+        maturity_descriptors: extras.maturity_descriptors,
+        voice: extras.voice,
+        camera: extras.camera,
+    })
+}
+
+/// For-sale game passes with their icons. With the session cookie Roblox
+/// also says which passes the account owns.
+async fn fetch_game_passes(
+    client: &Client,
+    universe_id: u64,
+    token: Option<&str>,
+) -> Result<Vec<GamePass>, ApiError> {
+    let url = format!("https://apis.roblox.com/game-passes/v1/universes/{universe_id}/game-passes");
+    let response: GamePassesResponse = get_json_inner(
+        client,
+        &url,
+        &[
+            ("passView", "Full".to_owned()),
+            ("pageSize", "50".to_owned()),
+        ],
+        token,
+    )
+    .await?;
+    let signed_in = token.is_some();
+    let passes: Vec<GamePassEntry> = response
+        .game_passes
+        .into_iter()
+        .filter(|pass| pass.is_for_sale && pass.price.is_some())
+        .collect();
+    if passes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let id_list = passes
+        .iter()
+        .map(|pass| pass.id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    // Icons are cosmetic: a failed lookup leaves the placeholder ticket.
+    let icons: HashMap<u64, String> = match get_json::<AssetThumbnailsResponse>(
+        client,
+        "https://thumbnails.roblox.com/v1/game-passes",
+        &[
+            ("gamePassIds", id_list),
+            ("size", "150x150".to_owned()),
+            ("format", "Png".to_owned()),
+        ],
+    )
+    .await
+    {
+        Ok(response) => response
+            .data
+            .into_iter()
+            .filter(|thumb| thumb.state == "Completed")
+            .filter_map(|thumb| thumb.image_url.map(|url| (thumb.target_id, url)))
+            .collect(),
+        Err(error) => {
+            log::warn!("game pass icons: {}", error.detail());
+            HashMap::new()
+        }
+    };
+
+    Ok(passes
+        .into_iter()
+        .map(|pass| GamePass {
+            id: pass.id,
+            name: if pass.display_name.trim().is_empty() {
+                pass.name
+            } else {
+                pass.display_name
+            },
+            price: pass.price.unwrap_or(0),
+            icon_url: icons.get(&pass.id).cloned(),
+            description: pass.description.trim().to_owned(),
+            owned: signed_in && pass.is_owned,
+        })
+        .collect())
+}
+
+#[derive(Default)]
+struct SignedInExtras {
+    maturity: Option<String>,
+    maturity_descriptors: Vec<String>,
+    voice: Option<bool>,
+    camera: Option<bool>,
+    social_links: Vec<SocialLink>,
+}
+
+/// Details Roblox only serves to a signed-in session. Each part is optional;
+/// a failure just leaves that row blank.
+async fn fetch_signed_in_extras(
+    client: &Client,
+    universe_id: u64,
+    token: Option<&str>,
+) -> SignedInExtras {
+    let Some(token) = token else {
+        return SignedInExtras::default();
+    };
+    let social_url = format!("https://games.roblox.com/v1/games/{universe_id}/social-links/list");
+    let voice_url = format!("https://voice.roblox.com/v1/settings/universe/{universe_id}");
+    let guidelines_body = serde_json::json!({ "universeId": universe_id });
+    let (social, voice, guidelines) = tokio::join!(
+        get_json_cookie::<SocialLinksResponse>(client, &social_url, token, &[]),
+        get_json_cookie::<VoiceSettingsResponse>(client, &voice_url, token, &[]),
+        post_json_cookie_csrf::<serde_json::Value>(
+            client,
+            "https://apis.roblox.com/experience-guidelines-service/v1beta1/detailed-guidelines",
+            token,
+            &guidelines_body,
+        ),
+    );
+
+    let social_links = match social {
+        Ok(response) => response
+            .data
+            .into_iter()
+            .filter(|link| link.url.starts_with("https://"))
+            .collect(),
+        Err(error) => {
+            log::warn!("social links: {}", error.detail());
+            Vec::new()
+        }
+    };
+    let (voice, camera) = match voice {
+        Ok(settings) => (Some(settings.voice), Some(settings.camera)),
+        Err(error) => {
+            log::warn!("voice settings: {}", error.detail());
+            (None, None)
+        }
+    };
+    let (maturity, maturity_descriptors) = match guidelines {
+        Ok(value) => (
+            maturity_from_guidelines(&value),
+            descriptors_from_guidelines(&value),
+        ),
+        Err(error) => {
+            log::warn!("experience guidelines: {}", error.detail());
+            (None, Vec::new())
+        }
+    };
+    SignedInExtras {
+        maturity,
+        maturity_descriptors,
+        voice,
+        camera,
+        social_links,
+    }
+}
+
+/// Pulls the short maturity label ("Minimal", "Mild", ...) out of the
+/// experience guidelines response. The label sits on the
+/// `ageRecommendation` object; `contentMaturity` is the fallback.
+fn maturity_from_guidelines(value: &serde_json::Value) -> Option<String> {
+    fn find<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        match value {
+            serde_json::Value::Object(map) => map
+                .get(key)
+                .or_else(|| map.values().find_map(|child| find(child, key))),
+            serde_json::Value::Array(items) => items.iter().find_map(|child| find(child, key)),
+            _ => None,
+        }
+    }
+    if let Some(name) = find(value, "ageRecommendation")
+        .and_then(|recommendation| recommendation.get("displayName"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return Some(strip_maturity_prefix(name));
+    }
+    find(value, "contentMaturity")
+        .and_then(serde_json::Value::as_str)
+        .and_then(capitalize_maturity)
+}
+
+/// The content descriptors listed under the maturity label ("Violence",
+/// "Blood", ...). Roblox nests them as `descriptorUsages`; descriptors
+/// marked as not present are skipped.
+fn descriptors_from_guidelines(value: &serde_json::Value) -> Vec<String> {
+    fn find_usages(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+        match value {
+            serde_json::Value::Object(map) => map
+                .get("descriptorUsages")
+                .and_then(serde_json::Value::as_array)
+                .or_else(|| map.values().find_map(find_usages)),
+            serde_json::Value::Array(items) => items.iter().find_map(find_usages),
+            _ => None,
+        }
+    }
+    let text = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let mut descriptors: Vec<String> = Vec::new();
+    for usage in find_usages(value).into_iter().flatten() {
+        if usage.get("contains").and_then(serde_json::Value::as_bool) == Some(false) {
+            continue;
+        }
+        let name = text(usage.get("descriptor").and_then(|d| d.get("displayName")))
+            .or_else(|| text(usage.get("displayName")))
+            .or_else(|| text(usage.get("descriptorDisplayName")))
+            .or_else(|| text(usage.get("name")).and_then(|name| capitalize_maturity(&name)));
+        if let Some(name) = name
+            && !descriptors.contains(&name)
+        {
+            descriptors.push(name);
+        }
+    }
+    descriptors
+}
+
+fn strip_maturity_prefix(label: &str) -> String {
+    label
+        .strip_prefix("Maturity:")
+        .unwrap_or(label)
+        .trim()
+        .to_owned()
+}
+
+fn capitalize_maturity(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let mut chars = raw.chars();
+    let first = chars.next()?;
+    Some(first.to_uppercase().chain(chars).collect())
+}
+
+/// Looks the experience up in public search to read its maturity label.
+async fn fetch_search_maturity(
+    client: &Client,
+    session: &str,
+    name: &str,
+    universe_id: u64,
+) -> Option<String> {
+    if name.trim().is_empty() {
+        return None;
+    }
+    let response: serde_json::Value = get_json(
+        client,
+        "https://apis.roblox.com/search-api/omni-search",
+        &[
+            ("searchQuery", name.to_owned()),
+            ("sessionId", session.to_owned()),
+            ("pageToken", String::new()),
+            ("pageType", "all".to_owned()),
+        ],
+    )
+    .await
+    .map_err(|error| log::warn!("maturity search: {}", error.detail()))
+    .ok()?;
+    let entry = response
+        .get("searchResults")?
+        .as_array()?
+        .iter()
+        .filter_map(|group| group.get("contents")?.as_array())
+        .flatten()
+        .find(|game| {
+            game.get("universeId").and_then(serde_json::Value::as_u64) == Some(universe_id)
+        })?;
+    if let Some(label) = entry
+        .get("ageRecommendationDisplayName")
+        .and_then(serde_json::Value::as_str)
+        .filter(|label| !label.trim().is_empty())
+    {
+        return Some(strip_maturity_prefix(label));
+    }
+    entry
+        .get("contentMaturity")
+        .and_then(serde_json::Value::as_str)
+        .and_then(capitalize_maturity)
+}
+
+/// One page of a server list for the Servers popup. Friends' and private
+/// servers need the session; public servers are open to anyone.
+async fn fetch_servers(
+    client: &Client,
+    place_id: u64,
+    kind: ServerKind,
+    cursor: Option<&str>,
+    token: Option<&str>,
+) -> Result<ServerPage, ApiError> {
+    let mut query = vec![("limit", "25".to_owned())];
+    if let Some(cursor) = cursor {
+        query.push(("cursor", cursor.to_owned()));
+    }
+    let player = |player: ServerPlayer| {
+        let name = if player.display_name.trim().is_empty() {
+            player.name
+        } else {
+            player.display_name
+        };
+        (player.id, name)
+    };
+    let (rows, next_cursor) = match kind {
+        ServerKind::Public | ServerKind::Friends => {
+            let path = if kind == ServerKind::Public {
+                query.push(("sortOrder", "Desc".to_owned()));
+                query.push(("excludeFullGames", "false".to_owned()));
+                "Public"
+            } else {
+                "Friend"
+            };
+            let url = format!("https://games.roblox.com/v1/games/{place_id}/servers/{path}");
+            let response: ServersResponse = get_json_inner(client, &url, &query, token).await?;
+            let rows = response
+                .data
+                .into_iter()
+                .filter(|server| !server.id.is_empty())
+                .map(|server| ServerRow {
+                    key: server.id.clone(),
+                    name: None,
+                    owner: None,
+                    owner_id: 0,
+                    playing: server.playing.max(server.players.len() as u64),
+                    max_players: server.max_players,
+                    ping: server
+                        .ping
+                        .filter(|ping| ping.is_finite() && *ping >= 0.0)
+                        .map(|ping| ping.round() as u32),
+                    players: server.players.into_iter().map(player).collect(),
+                    player_tokens: server.player_tokens,
+                    join: ServerJoin::Instance(server.id),
+                })
+                .collect::<Vec<_>>();
+            (rows, response.next_page_cursor)
+        }
+        ServerKind::Private => {
+            let url = format!("https://games.roblox.com/v1/games/{place_id}/private-servers");
+            let response: PrivateServersResponse =
+                get_json_inner(client, &url, &query, token).await?;
+            let rows = response
+                .data
+                .into_iter()
+                .map(|server| {
+                    let players: Vec<(u64, String)> =
+                        server.players.into_iter().map(player).collect();
+                    let owner = server.owner.map(player);
+                    ServerRow {
+                        key: server.vip_server_id.to_string(),
+                        name: Some(server.name).filter(|name| !name.trim().is_empty()),
+                        owner_id: owner.as_ref().map(|(id, _)| *id).unwrap_or(0),
+                        owner: owner.map(|(_, name)| name),
+                        playing: server.playing.unwrap_or(players.len() as u64),
+                        max_players: server.max_players,
+                        ping: None,
+                        players,
+                        player_tokens: Vec::new(),
+                        join: match server.access_code {
+                            Some(code) if !code.trim().is_empty() => ServerJoin::AccessCode(code),
+                            _ => ServerJoin::Unavailable,
+                        },
+                    }
+                })
+                .collect::<Vec<_>>();
+            (rows, response.next_page_cursor)
+        }
+    };
+
+    let ids: Vec<u64> = rows
+        .iter()
+        .flat_map(|row| {
+            row.players
+                .iter()
+                .map(|(id, _)| *id)
+                .chain(std::iter::once(row.owner_id))
+        })
+        .filter(|id| *id > 0)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let tokens: Vec<String> = rows
+        .iter()
+        .flat_map(|row| row.player_tokens.iter().cloned())
+        .filter(|token| !token.is_empty())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    log::debug!(
+        "servers ({kind:?}): {} rows, {} named players, {} player tokens",
+        rows.len(),
+        ids.len(),
+        tokens.len()
+    );
+    // Faces are cosmetic: a failed lookup leaves the default picture.
+    let (headshots, token_headshots) = tokio::join!(
+        async {
+            if ids.is_empty() {
+                return HashMap::new();
+            }
+            fetch_user_headshots(client, &ids)
+                .await
+                .unwrap_or_else(|error| {
+                    log::warn!("server headshots: {}", error.detail());
+                    HashMap::new()
+                })
+        },
+        fetch_token_headshots(client, &tokens),
+    );
+    Ok(ServerPage {
+        rows,
+        next_cursor: next_cursor.filter(|cursor| !cursor.is_empty()),
+        headshots,
+        token_headshots,
+    })
+}
+
+/// Resolves public-server player tokens to headshot URLs through the
+/// thumbnails batch endpoint, the way the Roblox website does.
+async fn fetch_token_headshots(client: &Client, tokens: &[String]) -> HashMap<String, String> {
+    let mut result = HashMap::new();
+    // The batch endpoint takes up to 100 requests at a time.
+    for chunk in tokens.chunks(100) {
+        let body = serde_json::Value::Array(
+            chunk
+                .iter()
+                .map(|token| {
+                    serde_json::json!({
+                        "requestId": token,
+                        "token": token,
+                        "type": "AvatarHeadShot",
+                        "size": "150x150",
+                        "format": "png",
+                        "isCircular": false,
+                    })
+                })
+                .collect(),
+        );
+        match post_json_public::<BatchThumbnailsResponse>(
+            client,
+            "https://thumbnails.roblox.com/v1/batch",
+            &body,
+        )
+        .await
+        {
+            Ok(response) => result.extend(response.data.into_iter().filter_map(|thumb| {
+                (thumb.state == "Completed")
+                    .then_some(thumb.image_url)
+                    .flatten()
+                    .map(|url| (thumb.request_id, url))
+            })),
+            Err(error) => log::warn!("server player headshots: {}", error.detail()),
+        }
+    }
+    result
+}
+
+/// A community's page for the developer popup: its info, icon and public
+/// experiences.
+async fn fetch_group(client: &Client, group_id: u64) -> Result<GroupBundle, ApiError> {
+    let group_url = format!("https://groups.roblox.com/v1/groups/{group_id}");
+    let games_url = format!("https://games.roblox.com/v2/groups/{group_id}/games");
+    let empty: [(&str, String); 0] = [];
+    let games_query = [
+        ("accessFilter", "Public".to_owned()),
+        ("limit", "50".to_owned()),
+        ("sortOrder", "Desc".to_owned()),
+    ];
+    let icon_query = [
+        ("groupIds", group_id.to_string()),
+        ("size", "150x150".to_owned()),
+        ("format", "Png".to_owned()),
+    ];
+    let (group, games, icon) = tokio::join!(
+        get_json::<GroupResponse>(client, &group_url, &empty),
+        get_json::<GroupGamesResponse>(client, &games_url, &games_query),
+        get_json::<AssetThumbnailsResponse>(
+            client,
+            "https://thumbnails.roblox.com/v1/groups/icons",
+            &icon_query,
+        ),
+    );
+    let group = group?;
+    let games = games.map(|response| response.data).unwrap_or_else(|error| {
+        log::warn!("group games: {}", error.detail());
+        Vec::new()
+    });
+    let icon_url = icon.ok().and_then(|response| {
+        response
+            .data
+            .into_iter()
+            .find(|thumb| thumb.state == "Completed")
+            .and_then(|thumb| thumb.image_url)
+    });
+    let owner = group.owner;
+    let mut games: Vec<(GameSummary, u64)> = games
+        .into_iter()
+        .filter_map(|game| {
+            let place = game.root_place.map(|place| place.id).filter(|id| *id > 0)?;
+            Some((
+                GameSummary {
+                    universe_id: game.id,
+                    root_place_id: place,
+                    name: game.name,
+                    player_count: 0,
+                    up_votes: 0,
+                    down_votes: 0,
+                    is_sponsored: false,
+                    creator_name: group.name.clone(),
+                    genre_l1: String::new(),
+                    content_type: String::new(),
+                },
+                game.visits,
+            ))
+        })
+        .collect();
+    games.sort_by_key(|game| std::cmp::Reverse(game.1));
+    Ok(GroupBundle {
+        id: group.id.max(group_id),
+        name: group.name,
+        description: group.description.trim().to_owned(),
+        member_count: group.member_count,
+        verified: group.verified,
+        owner_id: owner.as_ref().map(|owner| owner.user_id).unwrap_or(0),
+        owner_name: owner
+            .map(|owner| {
+                if owner.display_name.trim().is_empty() {
+                    owner.username
+                } else {
+                    owner.display_name
+                }
+            })
+            .unwrap_or_default(),
+        icon_url,
+        games,
     })
 }
 

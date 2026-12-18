@@ -45,12 +45,21 @@ struct Manifest {
     files: BTreeSet<String>,
 }
 
+/// Sober's own `close_on_leave` value, saved while a shell launch has
+/// replaced it. `original: None` means the key was absent.
+#[derive(Serialize, Deserialize)]
+struct CloseOnLeaveRestore {
+    original: Option<bool>,
+    applied: bool,
+}
+
 pub struct InGame {
     overlay_dir: PathBuf,
     sober_config: PathBuf,
     user_dir: PathBuf,
     manifest_file: PathBuf,
     backup_dir: PathBuf,
+    close_restore_file: PathBuf,
 }
 
 impl InGame {
@@ -63,6 +72,7 @@ impl InGame {
             user_dir: ingame.join("overlay"),
             manifest_file: ingame.join("overlay-manifest.json"),
             backup_dir: ingame.join("overlay-backup"),
+            close_restore_file: ingame.join("close-on-leave-restore.json"),
         }
     }
 
@@ -196,8 +206,108 @@ impl InGame {
         })
     }
 
-    pub fn set_close_on_leave(&self, value: bool) -> Result<(), String> {
-        self.set_sober_flag("close_on_leave", value)
+    /// Sets Sober's `close_on_leave` for a game the shell is about to start.
+    /// Sober's own value is recorded first and put back by
+    /// [`Self::restore_close_on_leave`] once that game ends, so starting
+    /// Sober by itself keeps the user's choice.
+    pub fn apply_close_on_leave_for_launch(&self, value: bool) -> Result<(), String> {
+        let (_, config) = read_sober_config(&self.sober_config)?;
+        let current = config
+            .get("close_on_leave")
+            .and_then(serde_json::Value::as_bool);
+        let pending = self.load_close_restore();
+        if pending.is_none() && current.unwrap_or(true) == value {
+            return Ok(());
+        }
+        // A record left by an earlier launch still holds the user's value.
+        let original = pending.map_or(current, |record| record.original);
+        self.save_close_restore(&CloseOnLeaveRestore {
+            original,
+            applied: value,
+        })?;
+        self.edit_sober_config(|object| {
+            object.insert("close_on_leave".to_owned(), serde_json::Value::Bool(value));
+        })
+    }
+
+    /// Puts back the `close_on_leave` value Sober had before a shell launch.
+    /// Returns true when Sober's config was changed.
+    pub fn restore_close_on_leave(&self) -> Result<bool, String> {
+        let Some(record) = self.load_close_restore() else {
+            return Ok(false);
+        };
+        let result = match read_sober_config(&self.sober_config) {
+            Ok((_, config)) => {
+                let current = config
+                    .get("close_on_leave")
+                    .and_then(serde_json::Value::as_bool);
+                // Changed in Sober's own settings since the launch: keep it.
+                if current != Some(record.applied) || current == record.original {
+                    Ok(false)
+                } else {
+                    self.edit_sober_config(|object| match record.original {
+                        Some(value) => {
+                            object.insert(
+                                "close_on_leave".to_owned(),
+                                serde_json::Value::Bool(value),
+                            );
+                        }
+                        None => {
+                            object.remove("close_on_leave");
+                        }
+                    })
+                    .map(|()| true)
+                }
+            }
+            // Sober's config is gone; Sober recreates it with its defaults.
+            Err(_) if !self.sober_config.exists() => Ok(false),
+            Err(error) => Err(error),
+        };
+        if result.is_ok() {
+            std::fs::remove_file(&self.close_restore_file).ok();
+        }
+        result
+    }
+
+    /// The value the shell's "return to shell" toggle showed before it
+    /// stopped writing to Sober's config: what Sober's config held then,
+    /// read from the backup the first edit left behind. `None` when the
+    /// shell never edited Sober's config.
+    pub fn close_on_leave_before_shell(&self) -> Option<Option<bool>> {
+        let (_, config) = read_sober_config(&self.sober_backup()).ok()?;
+        Some(
+            config
+                .get("close_on_leave")
+                .and_then(serde_json::Value::as_bool),
+        )
+    }
+
+    /// Sets or removes `close_on_leave` in Sober's config outright. Used
+    /// once to undo the permanent edit older versions made.
+    pub fn reset_close_on_leave(&self, value: Option<bool>) -> Result<(), String> {
+        self.edit_sober_config(|object| match value {
+            Some(value) => {
+                object.insert("close_on_leave".to_owned(), serde_json::Value::Bool(value));
+            }
+            None => {
+                object.remove("close_on_leave");
+            }
+        })
+    }
+
+    fn load_close_restore(&self) -> Option<CloseOnLeaveRestore> {
+        std::fs::read_to_string(&self.close_restore_file)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+    }
+
+    fn save_close_restore(&self, record: &CloseOnLeaveRestore) -> Result<(), String> {
+        if let Some(parent) = self.close_restore_file.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let text = serde_json::to_string(record).map_err(|error| error.to_string())?;
+        std::fs::write(&self.close_restore_file, text)
+            .map_err(|error| format!("could not save Sober's close_on_leave: {error}"))
     }
 
     pub fn set_console_ui(&self, value: bool) -> Result<(), String> {
@@ -209,15 +319,27 @@ impl InGame {
     }
 
     fn set_sober_flag(&self, key: &str, value: bool) -> Result<(), String> {
+        self.edit_sober_config(|object| {
+            object.insert(key.to_owned(), serde_json::Value::Bool(value));
+        })
+    }
+
+    fn sober_backup(&self) -> PathBuf {
+        self.sober_config
+            .with_extension("json.roblox-2016-xbox.bak")
+    }
+
+    fn edit_sober_config(
+        &self,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> Result<(), String> {
         let (header, mut config) = read_sober_config(&self.sober_config)?;
         let object = config
             .as_object_mut()
             .ok_or("Sober's config.json is not a JSON object")?;
-        object.insert(key.to_owned(), serde_json::Value::Bool(value));
+        edit(object);
 
-        let backup = self
-            .sober_config
-            .with_extension("json.roblox-2016-xbox.bak");
+        let backup = self.sober_backup();
         if !backup.exists() {
             std::fs::copy(&self.sober_config, &backup)
                 .map_err(|error| format!("could not back up Sober's config: {error}"))?;
@@ -366,6 +488,7 @@ mod tests {
             user_dir: root.join("app/overlay"),
             manifest_file: root.join("app/manifest.json"),
             backup_dir: root.join("app/backup"),
+            close_restore_file: root.join("app/close-on-leave-restore.json"),
         };
         (root, ingame)
     }
@@ -460,12 +583,69 @@ mod tests {
             "// !!! STOP !!!\n// keep me\n{\n    \"close_on_leave\": false,\n    \"fflags\": {}\n}\n",
         )
         .unwrap();
-        assert!(!ingame.sober_settings().unwrap().close_on_leave);
-        ingame.set_close_on_leave(true).unwrap();
+        assert!(!ingame.sober_settings().unwrap().console_ui);
+        ingame.set_console_ui(true).unwrap();
         let text = std::fs::read_to_string(&ingame.sober_config).unwrap();
         assert!(text.starts_with("// !!! STOP !!!\n// keep me\n{"));
-        assert!(text.contains("\"close_on_leave\": true"));
-        assert!(ingame.sober_settings().unwrap().close_on_leave);
+        assert!(text.contains("\"use_console_experience\": true"));
+        assert!(ingame.sober_settings().unwrap().console_ui);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn close_on_leave(ingame: &InGame) -> Option<bool> {
+        let (_, config) = read_sober_config(&ingame.sober_config).unwrap();
+        config
+            .get("close_on_leave")
+            .and_then(serde_json::Value::as_bool)
+    }
+
+    #[test]
+    fn close_on_leave_is_only_set_for_shell_launches() {
+        let (root, ingame) = temp_layout("close-launch");
+        std::fs::write(
+            &ingame.sober_config,
+            "// header\n{\n    \"close_on_leave\": false\n}\n",
+        )
+        .unwrap();
+
+        ingame.apply_close_on_leave_for_launch(true).unwrap();
+        assert_eq!(close_on_leave(&ingame), Some(true));
+        // A second launch before the first was restored keeps the original.
+        ingame.apply_close_on_leave_for_launch(true).unwrap();
+        assert!(ingame.restore_close_on_leave().unwrap());
+        assert_eq!(close_on_leave(&ingame), Some(false));
+        assert!(!ingame.close_restore_file.exists());
+        assert!(!ingame.restore_close_on_leave().unwrap());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn close_on_leave_restores_a_missing_key() {
+        let (root, ingame) = temp_layout("close-missing");
+        std::fs::write(&ingame.sober_config, "{\n    \"fflags\": {}\n}\n").unwrap();
+
+        // Sober's default already closes on leave: nothing to change.
+        ingame.apply_close_on_leave_for_launch(true).unwrap();
+        assert!(!ingame.close_restore_file.exists());
+
+        ingame.apply_close_on_leave_for_launch(false).unwrap();
+        assert_eq!(close_on_leave(&ingame), Some(false));
+        assert!(ingame.restore_close_on_leave().unwrap());
+        assert_eq!(close_on_leave(&ingame), None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn close_on_leave_keeps_a_change_made_in_sober() {
+        let (root, ingame) = temp_layout("close-changed");
+        std::fs::write(&ingame.sober_config, "{\n    \"fflags\": {}\n}\n").unwrap();
+
+        ingame.apply_close_on_leave_for_launch(false).unwrap();
+        // The user turns it on in Sober's settings while the game runs.
+        ingame.set_sober_flag("close_on_leave", true).unwrap();
+        assert!(!ingame.restore_close_on_leave().unwrap());
+        assert_eq!(close_on_leave(&ingame), Some(true));
+        assert!(!ingame.close_restore_file.exists());
         std::fs::remove_dir_all(&root).ok();
     }
 }

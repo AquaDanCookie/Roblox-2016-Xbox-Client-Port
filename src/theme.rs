@@ -19,6 +19,8 @@ pub const SECONDARY_BUTTON: Color32 = Color32::from_rgb(88, 95, 105);
 pub const DANGER: Color32 = Color32::from_rgb(205, 45, 53);
 pub const SUCCESS: Color32 = Color32::from_rgb(82, 164, 100);
 pub const NEGATIVE: Color32 = Color32::from_rgb(201, 106, 114);
+/// The green the 2016 site and shell used for R$ prices.
+pub const ROBUX: Color32 = Color32::from_rgb(2, 183, 87);
 
 pub const CANVAS_W: f32 = 1920.0;
 pub const CANVAS_H: f32 = 1080.0;

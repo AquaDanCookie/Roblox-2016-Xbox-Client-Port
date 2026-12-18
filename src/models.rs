@@ -148,8 +148,12 @@ pub struct GameDetails {
     pub favorited_count: u64,
     #[serde(rename = "genre_l1", default)]
     pub genre_l1: String,
+    #[serde(rename = "genre_l2", default)]
+    pub genre_l2: String,
     #[serde(rename = "isSponsored", default)]
     pub is_sponsored: bool,
+    #[serde(rename = "createVipServersAllowed", default)]
+    pub private_servers_allowed: bool,
 }
 
 #[derive(Deserialize)]
@@ -240,6 +244,298 @@ pub struct PlaceUniverseResponse {
     pub universe_id: u64,
 }
 
+#[derive(Deserialize)]
+pub struct GamePassesResponse {
+    #[serde(rename = "gamePasses", default)]
+    pub game_passes: Vec<GamePassEntry>,
+}
+
+#[derive(Deserialize)]
+pub struct GamePassEntry {
+    pub id: u64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "displayName", default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub price: Option<u64>,
+    #[serde(rename = "isForSale", default)]
+    pub is_for_sale: bool,
+    #[serde(
+        rename = "displayDescription",
+        default,
+        deserialize_with = "string_or_empty"
+    )]
+    pub description: String,
+    /// Only meaningful when the request carried the session cookie.
+    #[serde(rename = "isOwned", default)]
+    pub is_owned: bool,
+}
+
+/// A game pass from the experience's store, as shown under STORE.
+#[derive(Clone, Debug)]
+pub struct GamePass {
+    pub id: u64,
+    pub name: String,
+    pub price: u64,
+    pub icon_url: Option<String>,
+    pub description: String,
+    pub owned: bool,
+}
+
+/// Which server list the Servers popup shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerKind {
+    Public,
+    Friends,
+    Private,
+}
+
+impl ServerKind {
+    pub const ALL: [Self; 3] = [Self::Public, Self::Friends, Self::Private];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Public => 0,
+            Self::Friends => 1,
+            Self::Private => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Public => "Servers",
+            Self::Friends => "Friends' Servers",
+            Self::Private => "Private Servers",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ServersResponse {
+    #[serde(rename = "nextPageCursor", default)]
+    pub next_page_cursor: Option<String>,
+    #[serde(default, deserialize_with = "vec_or_default")]
+    pub data: Vec<ServerEntry>,
+}
+
+#[derive(Deserialize)]
+pub struct ServerEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(rename = "maxPlayers", default)]
+    pub max_players: u64,
+    #[serde(default)]
+    pub playing: u64,
+    #[serde(default)]
+    pub ping: Option<f64>,
+    #[serde(default, deserialize_with = "vec_or_default")]
+    pub players: Vec<ServerPlayer>,
+    /// Anonymous tokens for everyone in the server. Roblox only sends them
+    /// to a signed-in session; they resolve to avatar headshots.
+    #[serde(rename = "playerTokens", default, deserialize_with = "vec_or_default")]
+    pub player_tokens: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ServerPlayer {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub name: String,
+    #[serde(rename = "displayName", default, deserialize_with = "string_or_empty")]
+    pub display_name: String,
+}
+
+#[derive(Deserialize)]
+pub struct PrivateServersResponse {
+    #[serde(rename = "nextPageCursor", default)]
+    pub next_page_cursor: Option<String>,
+    #[serde(default, deserialize_with = "vec_or_default")]
+    pub data: Vec<PrivateServerEntry>,
+}
+
+#[derive(Deserialize)]
+pub struct PrivateServerEntry {
+    #[serde(rename = "vipServerId", default)]
+    pub vip_server_id: u64,
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub name: String,
+    #[serde(rename = "accessCode", default)]
+    pub access_code: Option<String>,
+    #[serde(rename = "maxPlayers", default)]
+    pub max_players: u64,
+    #[serde(default)]
+    pub playing: Option<u64>,
+    #[serde(default, deserialize_with = "vec_or_default")]
+    pub players: Vec<ServerPlayer>,
+    #[serde(default)]
+    pub owner: Option<ServerPlayer>,
+}
+
+/// How a server row is joined.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerJoin {
+    /// A public or friend's server, by its game instance ID.
+    Instance(String),
+    /// A private server the account has access to.
+    AccessCode(String),
+    /// Listed, but Roblox gave no way in (for example an expired
+    /// subscription).
+    Unavailable,
+}
+
+/// One row of the Servers popup, for any of the three lists.
+#[derive(Clone, Debug)]
+pub struct ServerRow {
+    pub key: String,
+    /// Private servers have a name and an owner; public ones do not.
+    pub name: Option<String>,
+    pub owner: Option<String>,
+    /// The private server owner's user ID, for their picture.
+    pub owner_id: u64,
+    pub playing: u64,
+    pub max_players: u64,
+    pub ping: Option<u32>,
+    /// (user ID, display name) of the people Roblox names in the server.
+    pub players: Vec<(u64, String)>,
+    /// Tokens for everyone in a public server, when Roblox sends them.
+    pub player_tokens: Vec<String>,
+    pub join: ServerJoin,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ServerPage {
+    pub rows: Vec<ServerRow>,
+    pub next_cursor: Option<String>,
+    /// Headshot URLs by user ID.
+    pub headshots: HashMap<u64, String>,
+    /// Headshot URLs by player token.
+    pub token_headshots: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+pub struct BatchThumbnailsResponse {
+    #[serde(default, deserialize_with = "vec_or_default")]
+    pub data: Vec<BatchThumbnail>,
+}
+
+#[derive(Deserialize)]
+pub struct BatchThumbnail {
+    #[serde(rename = "requestId", default, deserialize_with = "string_or_empty")]
+    pub request_id: String,
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub state: String,
+    #[serde(rename = "imageUrl", default)]
+    pub image_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct GroupResponse {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub name: String,
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub description: String,
+    #[serde(rename = "memberCount", default)]
+    pub member_count: u64,
+    #[serde(rename = "hasVerifiedBadge", default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub owner: Option<GroupOwner>,
+}
+
+#[derive(Deserialize)]
+pub struct GroupOwner {
+    #[serde(rename = "userId", default)]
+    pub user_id: u64,
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub username: String,
+    #[serde(rename = "displayName", default, deserialize_with = "string_or_empty")]
+    pub display_name: String,
+}
+
+#[derive(Deserialize)]
+pub struct GroupGamesResponse {
+    #[serde(default, deserialize_with = "vec_or_default")]
+    pub data: Vec<GroupGameEntry>,
+}
+
+#[derive(Deserialize)]
+pub struct GroupGameEntry {
+    pub id: u64,
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub name: String,
+    #[serde(rename = "rootPlace", default)]
+    pub root_place: Option<GroupGamePlace>,
+    #[serde(rename = "placeVisits", default)]
+    pub visits: u64,
+}
+
+#[derive(Deserialize)]
+pub struct GroupGamePlace {
+    #[serde(default)]
+    pub id: u64,
+}
+
+/// The developer popup for an experience made by a group (community).
+#[derive(Clone, Debug)]
+pub struct GroupBundle {
+    pub id: u64,
+    pub name: String,
+    pub description: String,
+    pub member_count: u64,
+    pub verified: bool,
+    pub owner_id: u64,
+    pub owner_name: String,
+    pub icon_url: Option<String>,
+    /// The group's public experiences, with visit counts.
+    pub games: Vec<(GameSummary, u64)>,
+}
+
+#[derive(Deserialize)]
+pub struct SocialLinksResponse {
+    #[serde(default)]
+    pub data: Vec<SocialLink>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SocialLink {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+}
+
+impl SocialLink {
+    /// The caption under the link's tile: the network name, the way the
+    /// Roblox site labels these links.
+    pub fn label(&self) -> String {
+        match self.kind.as_str() {
+            "Discord" => "Discord".to_owned(),
+            "YouTube" => "YouTube".to_owned(),
+            "Twitter" => "X".to_owned(),
+            "Twitch" => "Twitch".to_owned(),
+            "Facebook" => "Facebook".to_owned(),
+            "Guilded" => "Guilded".to_owned(),
+            "RobloxGroup" => "Community".to_owned(),
+            "" => self.title.clone(),
+            other => other.to_owned(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct VoiceSettingsResponse {
+    #[serde(rename = "isUniverseEnabledForVoice", default)]
+    pub voice: bool,
+    #[serde(rename = "isUniverseEnabledForAvatarVideo", default)]
+    pub camera: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct DetailsBundle {
     pub details: GameDetails,
@@ -247,6 +543,17 @@ pub struct DetailsBundle {
     pub thumbnail_url: Option<String>,
     pub media: Vec<MediaItem>,
     pub warnings: Vec<String>,
+    /// Game passes that are for sale, in the order Roblox returns them.
+    pub passes: Vec<GamePass>,
+    pub social_links: Vec<SocialLink>,
+    /// "Minimal", "Mild", ... `None` when Roblox did not say.
+    pub maturity: Option<String>,
+    /// The content descriptors behind the label ("Mild Violence", ...).
+    /// Only filled for a signed-in session.
+    pub maturity_descriptors: Vec<String>,
+    /// Voice chat and camera support. These need a signed-in session.
+    pub voice: Option<bool>,
+    pub camera: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

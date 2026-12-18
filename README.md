@@ -34,9 +34,11 @@ This is an unofficial fan project. It is not affiliated with, endorsed by, or su
 |---|---|
 | Shell | Title, sign-in, Home, Games, Search, Details, Favorites, Recently Played, Profile, Friends, Chat, Avatar, and Settings screens |
 | Catalog | Live sorts, search, place details, media, votes, favorites, and square game tiles in the 2016 layout |
+| Game page | Scrolls below Play to the experience's Store, an Information table (visits, content maturity, developer, server size, genre, dates, voice chat and camera support) and its social links. Everything opens in the shell: the full store with pass descriptions and owned passes, the content maturity label, the developer's community and its other experiences, and social links you can copy |
+| Servers | Public servers with player faces, ping and a join button, the servers your friends are in, and the private servers your account can join, each with its owner's picture |
 | Recently Played | Your account's Continue row from Roblox, plus every game joined through the shell, with "Played 2 hours ago" captions |
 | Account | WebKitGTK login window, read-only Sober session import, Secret Service storage, guest browsing, and sign-out |
-| Launch | Verified `roblox://` handoff to Sober, join confirmation from Sober's log, honest crash and timeout states, and a return to the shell when you leave the game |
+| Launch | Verified `roblox://` handoff to Sober, including a chosen public or private server, join confirmation from Sober's log, honest crash and timeout states, and a return to the shell when you leave the game |
 | In-game look | Classic arrow cursor and the 2016 Source Sans font in Roblox's own menus, chat and leaderboard, through Sober's asset overlay. Optional console menus |
 | Social | Friends and presence (refreshed every minute), friend profiles, joining a friend's exact server when Roblox shares it, Add Friends, and Roblox platform chat |
 | Avatar | Scrolling inventory categories, packages, platform outfits, build and skin colour controls for mouse or D-pad, and a full-body avatar render |
@@ -116,8 +118,9 @@ To also sign out and remove all local data:
 1. Start the app and press any key, click, or controller button on the title screen.
 2. Sign in through the Roblox login window, import an existing Sober session, or continue as a guest.
 3. Browse Home, Games, or Search, then select an experience to open its details. RECENT, next to FAVORITES on the Games screen, lists the games you played lately.
-4. Press Play. The app hands the place ID to Sober and shows Joined only after Sober's log confirms the join.
-5. Settings contains Account, Audio, Video, In-Game, Controls, and Diagnostics tabs.
+4. Press Play. The app hands the place ID to Sober and shows Joined only after Sober's log confirms the join. To pick a server instead, press SERVERS and choose JOIN on a public, friend's or private server.
+5. Scroll down on a game's page, or move down past Play, for its Store, Information and Social Media. Their entries open popups inside the shell; Back, Esc or a click outside closes them.
+6. Settings contains Account, Audio, Video, In-Game, Controls, and Diagnostics tabs.
 
 The Xbox button prompts used by the original client are hidden in this build. The `...` buttons on Home and Games open the 2016-style sliding category browser.
 
@@ -132,8 +135,8 @@ Session tokens are stored in the system Secret Service. If the Secret Service is
 | Back | Esc, Backspace | B |
 | Search | Y | Y |
 | Settings | X | X, Start, Guide |
-| Switch nav tab | | LB, RB |
-| Previous or next page | | LT, RT |
+| Switch nav tab, or server list tab in the Servers popup | | LB, RB |
+| Previous or next page, or scroll a popup | Mouse wheel | LT, RT |
 | Mute | M | |
 | Screenshot | F12 | View |
 
@@ -146,7 +149,7 @@ Settings > In-Game changes how Roblox itself looks while you play. Everything th
 | Classic arrow cursor | Draws the 2014-2021 Roblox arrow with smooth edges, so it stays clean at fractional display scales. Pick the black or the white arrow; the other colour shows over things you can click. "Use it in this menu too" replaces the system pointer in the shell with the same arrow |
 | 2016 font | Points the Builder Sans font family at the Source Sans Pro files that ship inside Roblox, so the Esc menu, chat, player list and leaderboard use the 2016 typeface. Games that pick Builder Sans for their own UI change too |
 | Use my own replacement files | Copies everything in `~/.local/share/roblox-2016-xbox/ingame/overlay/` into Sober's overlay. Use the same folder layout as the Roblox APK, for example `content/textures/Cursors/KeyboardMouse/ArrowCursor.png` |
-| Return to this shell when I leave a game | Sober's `close_on_leave`. Sober closes when you leave the game and the shell comes back to the screen you launched from |
+| Return to this shell when I leave a game | Sober closes when you leave a game started from the shell, and the shell comes back to the screen you launched from. Sets Sober's `close_on_leave` only for that launch and puts Sober's own value back when the game ends, so opening Sober by itself is unaffected |
 | Console (Xbox) in-game menus | Sober's `use_console_experience`. Games may treat you as a console player |
 | Larger in-game interface | Turns off Sober's `enable_hidpi`. Roblox has no size setting for the player list alone; on a scaled display this lets the screen enlarge the whole game image, interface included |
 
@@ -198,13 +201,17 @@ packaging/           desktop entry and icons
 |---|---|
 | ![Games screen](screenshots/games.png) | ![Search screen](screenshots/search.png) |
 
-| Details | Category browser |
+| Details | Store, Information and Social Media |
 |---|---|
-| ![Game details](screenshots/details.png) | ![Category browser](screenshots/browse.png) |
+| ![Game details](screenshots/details.png) | ![Store, Information and Social Media sections](screenshots/details-info.png) |
 
-| Loading |
-|---|
-| ![Loading screen](screenshots/loading.png) |
+| Servers | Store |
+|---|---|
+| ![Servers popup](screenshots/servers.png) | ![Store popup](screenshots/store.png) |
+
+| Category browser | Loading |
+|---|---|
+| ![Category browser](screenshots/browse.png) | ![Loading screen](screenshots/loading.png) |
 
 ## Tests
 
@@ -212,7 +219,7 @@ packaging/           desktop entry and icons
 cargo test
 ```
 
-The unit tests cover launch URI construction, join marker matching, wrong-place rejection, crash detection, the Continue row parser, play history, the asset overlay backup and restore, Sober config editing, the classic cursor styles, number formatting, the in-memory audio loop, including loop-point detection and loudness on the bundled theme, the hiss filter, gain ramps and effect tail fades, and the scroller used by the Games columns and the category carousel.
+The unit tests cover launch URI construction, including private server access codes, join marker matching, wrong-place rejection, crash detection, the Continue row parser, play history, the asset overlay backup and restore, Sober config editing, the classic cursor styles, number formatting, the in-memory audio loop, including loop-point detection and loudness on the bundled theme, the hiss filter, gain ramps and effect tail fades, and the scroller used by the Games columns and the category carousel.
 
 To check controller navigation without a controller, `--demo-keys` replays inputs and works with `--screenshot`:
 
@@ -233,9 +240,9 @@ To check controller navigation without a controller, `--demo-keys` replays input
 - In-game, only the cursor, fonts and textures can be restyled. The leaderboard, player list and Esc menu keep Roblox's current layout.
 - The bundled 2016 video, menu theme, UI sound recordings, game thumbnails, and reference captures are copyrighted. They remain the property of their respective owners and are not covered by the project's source license. The fallback scene is generated, not the original 3D scene.
 - Gamepad support is implemented but has not been tested on physical hardware.
-- Voice chat, Xbox Live party features, purchases, trades, and the 3D avatar editor are not implemented.
+- Voice chat, Xbox Live party features, purchases (including game passes and private servers), trades, and the 3D avatar editor are not implemented.
 - The project has been tested on one Linux setup (CachyOS, KDE Wayland, NVIDIA). Other compositors, GPUs, and distributions may need adjustments.
-- Signed-in screenshots are not included because they contain account and friend data.
+- The screenshots show no account or friend data. The Servers screenshot was taken signed out, so it shows placeholder figures; signed in, the rows show the players' faces.
 
 ## Legal and asset notice
 

@@ -8,6 +8,13 @@ use crate::screens::{self, ButtonKind, Screen};
 use crate::theme;
 use crate::util;
 
+/// Scrolled page content is clipped below the back button.
+const PAGE_CLIP_TOP: f32 = 104.0;
+/// How close to the top and bottom edges a focused control may sit before
+/// the page scrolls to follow it.
+const FOLLOW_TOP: f32 = PAGE_CLIP_TOP + 30.0;
+const FOLLOW_BOTTOM: f32 = 40.0;
+
 impl App {
     pub fn show_details(&mut self, canvas: &mut Canvas, background: &TextureHandle) {
         let dim = screens::adaptive_dim(canvas, 28);
@@ -18,39 +25,100 @@ impl App {
             canvas.focus.set("details:play");
         }
 
-        let back_label = match self.details.from {
-            Screen::Home => "Home",
-            Screen::Games => "Games",
-            Screen::Favorites => "Favorites",
-            Screen::Recent => "Recent",
-            Screen::Search => "Search",
-            Screen::Browse => "Browse",
-            _ => "Back",
-        };
-        if screens::back_button(canvas, "details:back", back_label) {
-            if matches!(canvas.sfx.last(), Some(Sfx::Select)) {
-                canvas.sfx.pop();
-            }
-            self.music
-                .play_sfx(Sfx::SlideOut, &self.paths, &self.config);
-            self.goto(self.details.from);
-            return;
-        }
-
         let bundle = match &self.details.details {
             Load::Ready(bundle) => bundle.clone(),
             Load::Loading | Load::Idle => {
                 self.draw_loading(canvas);
+                self.details_back(canvas);
                 return;
             }
             Load::Failed(message) => {
+                let message = message.clone();
                 let rect = Rect::from_min_size(Pos2::new(150.0, 240.0), Vec2::new(1620.0, 520.0));
-                if screens::error_panel(canvas, rect, message, None, "details:retry") {
+                if screens::error_panel(canvas, rect, &message, None, "details:retry") {
                     self.retry_details();
                 }
+                self.details_back(canvas);
                 return;
             }
         };
+
+        // While a popup is open the page is only a backdrop: its controls
+        // neither take the pointer nor the wheel.
+        let popup_open = self.details.popup.is_some();
+        let input_was = canvas.input_enabled;
+        if popup_open {
+            canvas.input_enabled = false;
+        }
+
+        // The description box scrolls on its own. Lay it out first so the
+        // wheel can go to the box while it has text left to show, and to
+        // the page otherwise.
+        let description = util::strip_html(&bundle.details.description);
+        let description = description.trim();
+        let desc_rect = Rect::from_min_size(Pos2::new(753.0, 400.0), Vec2::new(430.0, 380.0));
+        let desc_galley = (!description.is_empty())
+            .then(|| canvas.wrapped(desc_rect, description, 24.0, theme::TEXT_SECONDARY, false));
+        let desc_height = desc_galley
+            .as_ref()
+            .map(|galley| galley.size().y / canvas.scale)
+            .unwrap_or(0.0);
+        let desc_max = (desc_height - desc_rect.height()).max(0.0);
+
+        let max_page = (self.details.page_height - theme::CANVAS_H).max(0.0);
+        let wheel = if popup_open {
+            0.0
+        } else {
+            canvas.ui.input(|input| input.smooth_scroll_delta.y)
+        };
+        if wheel != 0.0 {
+            let over_description = canvas.ui.rect_contains_pointer(
+                canvas.screen_rect(desc_rect.translate(Vec2::new(0.0, -self.details.page_scroll))),
+            );
+            let description_moves = desc_max > 0.0
+                && if wheel > 0.0 {
+                    self.details.scroll > 0.0
+                } else {
+                    self.details.scroll < desc_max
+                };
+            if over_description && description_moves {
+                self.details.scroll = (self.details.scroll - wheel).clamp(0.0, desc_max);
+            } else {
+                // The wheel is already smoothed by egui; move both values
+                // so it is not eased a second time.
+                self.details.page_scroll_target =
+                    (self.details.page_scroll_target - wheel).clamp(0.0, max_page);
+                self.details.page_scroll = (self.details.page_scroll - wheel).clamp(0.0, max_page);
+            }
+        }
+        self.details.page_scroll_target = self.details.page_scroll_target.clamp(0.0, max_page);
+        let gap = self.details.page_scroll_target - self.details.page_scroll;
+        if gap.abs() < 0.5 {
+            self.details.page_scroll = self.details.page_scroll_target;
+        } else {
+            let dt = canvas.ui.input(|input| input.stable_dt).clamp(0.0, 0.1);
+            self.details.page_scroll += gap * (1.0 - (-dt * 14.0).exp());
+            canvas.ui.ctx().request_repaint();
+        }
+        let page_scroll = self.details.page_scroll;
+
+        // Everything below is drawn in page coordinates: shifted up by the
+        // page scroll and clipped under the back button, for both painting
+        // and pointer hits.
+        let viewport = Rect::from_min_max(
+            Pos2::new(0.0, PAGE_CLIP_TOP),
+            Pos2::new(theme::CANVAS_W, theme::CANVAS_H),
+        );
+        let viewport_screen = canvas.screen_rect(viewport);
+        let outer_clip = canvas.ui.clip_rect();
+        canvas
+            .ui
+            .set_clip_rect(viewport_screen.intersect(outer_clip));
+        let clipped = canvas.painter.with_clip_rect(viewport_screen);
+        let original_painter = std::mem::replace(&mut canvas.painter, clipped);
+        let saved_translate = canvas.translate;
+        canvas.translate = saved_translate - Vec2::new(0.0, page_scroll * canvas.scale);
+        let first_item = canvas.registry.len();
 
         let mut urls = Vec::new();
         if let Some(url) = &bundle.thumbnail_url {
@@ -154,51 +222,49 @@ impl App {
             );
         }
 
-        let description = util::strip_html(&bundle.details.description);
-        let desc_rect = Rect::from_min_size(Pos2::new(753.0, 400.0), Vec2::new(430.0, 380.0));
-        if description.trim().is_empty() {
-            canvas.text(
-                Pos2::new(753.0, 410.0),
-                Align2::LEFT_TOP,
-                "No description was provided.",
-                24.0,
-                theme::TEXT_MUTED,
-                false,
-            );
-        } else {
-            let galley = canvas.wrapped(
-                desc_rect,
-                description.trim(),
-                24.0,
-                theme::TEXT_SECONDARY,
-                false,
-            );
-            let content_height = galley.size().y / canvas.scale;
-            let max_scroll = (content_height - desc_rect.height()).max(0.0);
-            let wheel = canvas.ui.input(|input| input.smooth_scroll_delta.y);
-            if wheel != 0.0 {
-                self.details.scroll = (self.details.scroll - wheel).clamp(0.0, max_scroll);
+        match desc_galley {
+            None => {
+                canvas.text(
+                    Pos2::new(753.0, 410.0),
+                    Align2::LEFT_TOP,
+                    "No description was provided.",
+                    24.0,
+                    theme::TEXT_MUTED,
+                    false,
+                );
             }
-            self.details.scroll = self.details.scroll.clamp(0.0, max_scroll);
-            let text_pos = Pos2::new(desc_rect.min.x, desc_rect.min.y - self.details.scroll);
-            // The galley carries its own text colour; drawing a second,
-            // offset copy with a different fallback colour produced a ghosted
-            // double image instead of a shadow.
-            canvas.galley_clipped(text_pos, galley, theme::TEXT_SECONDARY, desc_rect);
+            Some(galley) => {
+                self.details.scroll = self.details.scroll.clamp(0.0, desc_max);
+                let text_pos = Pos2::new(desc_rect.min.x, desc_rect.min.y - self.details.scroll);
+                // The galley carries its own text colour; drawing a second,
+                // offset copy with a different fallback colour produced a
+                // ghosted double image instead of a shadow.
+                canvas.galley_clipped(text_pos, galley, theme::TEXT_SECONDARY, desc_rect);
 
-            let track = Rect::from_min_size(
-                Pos2::new(desc_rect.max.x + 8.0, desc_rect.min.y),
-                Vec2::new(5.0, desc_rect.height()),
-            );
-            screens::drag_scrollbar(
-                canvas,
-                "details:description-scrollbar",
-                track,
-                content_height,
-                desc_rect.height(),
-                &mut self.details.scroll,
-                &mut self.scroll_drag,
-            );
+                let track = Rect::from_min_size(
+                    Pos2::new(desc_rect.max.x + 8.0, desc_rect.min.y),
+                    Vec2::new(5.0, desc_rect.height()),
+                );
+                // Under a popup the bar is drawn but ignores the pointer.
+                let mut scroll = self.details.scroll;
+                let mut idle_drag = None;
+                screens::drag_scrollbar(
+                    canvas,
+                    "details:description-scrollbar",
+                    track,
+                    desc_height,
+                    desc_rect.height(),
+                    &mut scroll,
+                    if popup_open {
+                        &mut idle_drag
+                    } else {
+                        &mut self.scroll_drag
+                    },
+                );
+                if !popup_open {
+                    self.details.scroll = scroll;
+                }
+            }
         }
 
         let info_y = 802.0;
@@ -286,6 +352,7 @@ impl App {
 
         let play = Rect::from_min_size(Pos2::new(156.0, 952.0), Vec2::new(232.0, 80.0));
         let favorite = Rect::from_min_size(Pos2::new(412.0, 952.0), Vec2::new(220.0, 80.0));
+        let servers = Rect::from_min_size(Pos2::new(656.0, 952.0), Vec2::new(220.0, 80.0));
 
         let play_clicked =
             screens::button(canvas, "details:play", play, "Play", ButtonKind::Play, true);
@@ -305,6 +372,94 @@ impl App {
         ) {
             self.toggle_favorite(bundle.details.id);
         }
+        if screens::button(
+            canvas,
+            "details:servers",
+            servers,
+            "Servers",
+            ButtonKind::Secondary,
+            true,
+        ) {
+            self.open_servers_popup(bundle.details.root_place_id);
+        }
+
+        // Store, Information and Social Media, below the fold.
+        let page_height = self.draw_details_sections(canvas, &bundle);
+        self.details.page_height = page_height;
+        let max_page = (page_height - theme::CANVAS_H).max(0.0);
+
+        // Keyboard and gamepad focus pulls the page along. Mouse hover is
+        // left alone so pointing at a half-visible row does not jump.
+        if canvas.focus_visible
+            && !popup_open
+            && let Some(rect) = canvas.registry[first_item..]
+                .iter()
+                .find(|item| canvas.focus.current.as_deref() == Some(item.id.as_str()))
+                .map(|item| item.rect)
+        {
+            let target = &mut self.details.page_scroll_target;
+            if rect.max.y <= theme::CANVAS_H - FOLLOW_BOTTOM {
+                // A control on the first screen: return to the top.
+                if rect.min.y - *target < FOLLOW_TOP {
+                    *target = 0.0;
+                }
+            } else {
+                // Leave room above for the section label and below for the
+                // name and price under a store tile.
+                let top = rect.min.y - 70.0;
+                let bottom = rect.max.y + 20.0;
+                if top - *target < FOLLOW_TOP {
+                    *target = top - FOLLOW_TOP;
+                } else if bottom - *target > theme::CANVAS_H - FOLLOW_BOTTOM {
+                    *target = bottom - (theme::CANVAS_H - FOLLOW_BOTTOM);
+                }
+            }
+            *target = target.clamp(0.0, max_page);
+        }
+
+        // Focus navigation and pointer bookkeeping work in screen space, so
+        // store this frame's controls where they actually appear.
+        for item in &mut canvas.registry[first_item..] {
+            item.rect = item.rect.translate(Vec2::new(0.0, -page_scroll));
+        }
+        canvas.translate = saved_translate;
+        canvas.painter = original_painter;
+        canvas.ui.set_clip_rect(outer_clip);
+
+        let before = self.details.page_scroll_target;
+        let mut target = before;
+        let mut idle_drag = None;
+        screens::drag_scrollbar(
+            canvas,
+            "details:page-scrollbar",
+            Rect::from_min_size(
+                Pos2::new(theme::CANVAS_W - 44.0, FOLLOW_TOP),
+                Vec2::new(5.0, theme::CANVAS_H - FOLLOW_TOP - FOLLOW_BOTTOM),
+            ),
+            page_height,
+            theme::CANVAS_H,
+            &mut target,
+            if popup_open {
+                &mut idle_drag
+            } else {
+                &mut self.scroll_drag
+            },
+        );
+        if target != before && !popup_open {
+            self.details.page_scroll_target = target;
+            self.details.page_scroll = target;
+        }
+
+        // Drawn last so it stays on top of content scrolled under it.
+        if self.details_back(canvas) {
+            return;
+        }
+
+        canvas.input_enabled = input_was;
+        if popup_open {
+            self.draw_details_popup(canvas, &bundle);
+            return;
+        }
 
         if play_clicked {
             // The launch swoosh is the confirm sound for PLAY. Avoid stacking
@@ -318,10 +473,35 @@ impl App {
                     place_id: bundle.details.root_place_id,
                     universe_id: bundle.details.id,
                     game_instance: None,
+                    access_code: None,
                 },
                 Screen::Details,
             );
         }
+    }
+
+    /// The back button in the top-left corner. Returns true when it left
+    /// the page.
+    fn details_back(&mut self, canvas: &mut Canvas) -> bool {
+        let back_label = match self.details.from {
+            Screen::Home => "Home",
+            Screen::Games => "Games",
+            Screen::Favorites => "Favorites",
+            Screen::Recent => "Recent",
+            Screen::Search => "Search",
+            Screen::Browse => "Browse",
+            _ => "Back",
+        };
+        if !screens::back_button(canvas, "details:back", back_label) {
+            return false;
+        }
+        if matches!(canvas.sfx.last(), Some(Sfx::Select)) {
+            canvas.sfx.pop();
+        }
+        self.music
+            .play_sfx(Sfx::SlideOut, &self.paths, &self.config);
+        self.goto(self.details.from);
+        true
     }
 
     fn draw_loading(&self, canvas: &mut Canvas) {

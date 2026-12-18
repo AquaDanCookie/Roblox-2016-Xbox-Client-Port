@@ -3,6 +3,8 @@ pub mod boot;
 pub mod browse;
 pub mod chat;
 pub mod details;
+pub mod details_popups;
+pub mod details_sections;
 pub mod favorites;
 pub mod games;
 pub mod home;
