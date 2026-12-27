@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
 
 use secrecy::SecretString;
 
@@ -142,38 +141,6 @@ pub fn read_sober_token(paths: &Paths) -> Result<String, String> {
         }
     }
     Err("Sober is installed but not signed in.".to_owned())
-}
-
-pub struct LoginProcess {
-    pub child: Child,
-    pub out: PathBuf,
-}
-
-impl Drop for LoginProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.out);
-    }
-}
-
-pub fn spawn_login_helper(paths: &Paths) -> Result<LoginProcess, String> {
-    let out = paths
-        .data_dir
-        .join(format!("login-{}.token", std::process::id()));
-    let _ = std::fs::remove_file(&out);
-    let exe = std::env::current_exe()
-        .map_err(|error| format!("Could not find the app binary: {error}"))?;
-    let child = Command::new(exe)
-        .arg("--login-helper")
-        .arg("--out")
-        .arg(&out)
-        .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|error| format!("Could not open the Roblox sign-in window: {error}"))?;
-    Ok(LoginProcess { child, out })
 }
 
 fn write_private(path: &Path, value: &str) -> std::io::Result<()> {

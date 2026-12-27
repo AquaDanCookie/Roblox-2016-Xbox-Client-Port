@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="packaging/icons/256x256.png" width="112" alt="Roblox 2016 Xbox Client icon">
+  <img src="packaging/icons/256x256.png?v=1" width="112" alt="Roblox 2016 Xbox Client icon">
 </p>
 
 <h1 align="center">Roblox 2016 Xbox Client</h1>
@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img src="screenshots/title.png" alt="Title screen">
+  <img src="screenshots/title.png?v=1" alt="Title screen">
 </p>
 
 ---
@@ -37,38 +37,46 @@ This is an unofficial fan project. It is not affiliated with, endorsed by, or su
 | Game page | Scrolls below Play to the experience's Store, an Information table (visits, content maturity, developer, server size, genre, dates, voice chat and camera support) and its social links. Everything opens in the shell: the full store with pass descriptions and owned passes, the content maturity label, the developer's community and its other experiences, and social links you can copy |
 | Servers | Public servers with player faces, ping and a join button, the servers your friends are in, and the private servers your account can join, each with its owner's picture |
 | Recently Played | Your account's Continue row from Roblox, plus every game joined through the shell, with "Played 2 hours ago" captions |
-| Account | WebKitGTK login window, read-only Sober session import, Secret Service storage, guest browsing, and sign-out |
+| Account | Roblox login page in a temporary window of your installed browser, read-only Sober session import, Secret Service storage, guest browsing, and sign-out |
 | Launch | Verified `roblox://` handoff to Sober, including a chosen public or private server, join confirmation from Sober's log, honest crash and timeout states, and a return to the shell when you leave the game |
 | In-game look | Classic arrow cursor and the 2016 Source Sans font in Roblox's own menus, chat and leaderboard, through Sober's asset overlay. Optional console menus |
 | Social | Friends and presence (refreshed every minute), friend profiles, joining a friend's exact server when Roblox shares it, Add Friends, and Roblox platform chat |
 | Avatar | Scrolling inventory categories, packages, platform outfits, build and skin colour controls for mouse or D-pad, and a full-body avatar render |
 | Media | Bundled 2016 background video, menu music, and UI sounds, with user overrides and a generated fallback scene |
 | Input | Keyboard, mouse, and gamepad support through `gilrs` |
-| Operations | Single-instance lock, persistent app log, and a no-root install and uninstall |
+| Operations | Single-instance lock, persistent app log, a no-root install and uninstall, and install commands for your distribution when something is missing |
 
 The shell does not invent account data, game data, or launch results. Empty, loading, and error states are shown for the live data it fetches.
 
 ## Requirements
 
 - Linux. The project was developed and tested on CachyOS with KDE Plasma Wayland and an NVIDIA GPU.
-- Rust 1.95 or newer, with edition 2024 support.
-- GTK 3 and WebKitGTK 4.1 development packages.
+- Rust 1.95 or newer, with edition 2024 support, to build from source. The release download does not need it.
+- Firefox, Chromium or a browser based on either (Chrome, Brave, Edge, Vivaldi, LibreWolf, Floorp, Waterfox, Zen) for signing in. Native, Flatpak and Snap packages are recognised.
 - `ffmpeg` for the video background.
 - [Sober](https://vinegarhq.org/Sober/) from Flathub for game launches.
 - A Roblox account for authenticated features. Guest browsing works without one.
 - A gamepad is optional.
 
-On Arch Linux and CachyOS:
+The release download needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, or later). To list what is missing on your system, with the command to install it:
 
 ```bash
-sudo pacman -S --needed base-devel rustup gtk3 webkit2gtk-4.1 ffmpeg
+./roblox-2016-xbox --check
+```
+
+`install.sh` runs the same check. The app also names missing programs on the title screen and lists them in Settings > Diagnostics. If the window cannot open because a system library is missing, a dialog names the package to install.
+
+To build from source on Arch Linux and CachyOS:
+
+```bash
+sudo pacman -S --needed base-devel rustup alsa-lib ffmpeg
 rustup default stable
 ```
 
 On Debian and Ubuntu, the matching development packages are usually:
 
 ```bash
-sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev ffmpeg
+sudo apt install build-essential pkg-config libasound2-dev libudev-dev ffmpeg
 ```
 
 Install Rust with `rustup` if your distribution package is older than 1.95. Package names differ across distributions.
@@ -116,7 +124,7 @@ To also sign out and remove all local data:
 ## Use
 
 1. Start the app and press any key, click, or controller button on the title screen.
-2. Sign in through the Roblox login window, import an existing Sober session, or continue as a guest.
+2. Sign in on the Roblox login page (its window closes by itself when you are done), import an existing Sober session, or continue as a guest.
 3. Browse Home, Games, or Search, then select an experience to open its details. RECENT, next to FAVORITES on the Games screen, lists the games you played lately.
 4. Press Play. The app hands the place ID to Sober and shows Joined only after Sober's log confirms the join. To pick a server instead, press SERVERS and choose JOIN on a public, friend's or private server.
 5. Scroll down on a game's page, or move down past Play, for its Store, Information and Social Media. Their entries open popups inside the shell; Back, Esc or a click outside closes them.
@@ -124,7 +132,7 @@ To also sign out and remove all local data:
 
 The Xbox button prompts used by the original client are hidden in this build. The `...` buttons on Home and Games open the 2016-style sliding category browser.
 
-Session tokens are stored in the system Secret Service. If the Secret Service is unavailable, the app writes a `0600` fallback file under `~/.local/share/roblox-2016-xbox/` and logs a warning. Signing out deletes both the keyring entry and the fallback file. The Sober session import is read-only, and the WebKitGTK login window uses an ephemeral context, so its cookies are discarded when it closes.
+Session tokens are stored in the system Secret Service. If the Secret Service is unavailable, the app writes a `0600` fallback file under `~/.local/share/roblox-2016-xbox/` and logs a warning. Signing out deletes both the keyring entry and the fallback file. The Sober session import is read-only, and the login window runs your browser with a temporary profile, separate from your own, that is deleted when the window closes.
 
 ## Controls
 
@@ -179,7 +187,8 @@ src/
   app.rs             application state and screen routing
   api.rs             Roblox web API client
   auth.rs            session storage, Sober import, token validation
-  login_helper.rs    isolated WebKitGTK login window
+  login_window.rs    Roblox login page in a temporary browser profile
+  requirements.rs    missing programs and libraries, with install commands
   launch.rs          Sober handoff and join confirmation
   history.rs         local play history for Recently Played
   ingame.rs          Sober asset overlay and config.json options
@@ -199,19 +208,19 @@ packaging/           desktop entry and icons
 
 | Games | Search |
 |---|---|
-| ![Games screen](screenshots/games.png) | ![Search screen](screenshots/search.png) |
+| ![Games screen](screenshots/games.png?v=1) | ![Search screen](screenshots/search.png?v=1) |
 
 | Details | Store, Information and Social Media |
 |---|---|
-| ![Game details](screenshots/details.png) | ![Store, Information and Social Media sections](screenshots/details-info.png) |
+| ![Game details](screenshots/details.png?v=1) | ![Store, Information and Social Media sections](screenshots/details-info.png?v=1) |
 
 | Servers | Store |
 |---|---|
-| ![Servers popup](screenshots/servers.png) | ![Store popup](screenshots/store.png) |
+| ![Servers popup](screenshots/servers.png?v=1) | ![Store popup](screenshots/store.png?v=1) |
 
 | Category browser | Loading |
 |---|---|
-| ![Category browser](screenshots/browse.png) | ![Loading screen](screenshots/loading.png) |
+| ![Category browser](screenshots/browse.png?v=1) | ![Loading screen](screenshots/loading.png?v=1) |
 
 ## Tests
 
@@ -219,7 +228,13 @@ packaging/           desktop entry and icons
 cargo test
 ```
 
-The unit tests cover launch URI construction, including private server access codes, join marker matching, wrong-place rejection, crash detection, the Continue row parser, play history, the asset overlay backup and restore, Sober config editing, the classic cursor styles, number formatting, the in-memory audio loop, including loop-point detection and loudness on the bundled theme, the hiss filter, gain ramps and effect tail fades, and the scroller used by the Games columns and the category carousel.
+The unit tests cover launch URI construction, including private server access codes, join marker matching, wrong-place rejection, crash detection, the Continue row parser, play history, the asset overlay backup and restore, Sober config editing, the classic cursor styles, number formatting, browser detection, reading the session cookie, install commands per distribution, the in-memory audio loop, including loop-point detection and loudness on the bundled theme, the hiss filter, gain ramps and effect tail fades, and the scroller used by the Games columns and the category carousel.
+
+One more test opens each installed browser on the Roblox login page and checks that the shell can read its cookies. It needs a display and a network connection:
+
+```bash
+cargo test installed_browsers -- --ignored --nocapture
+```
 
 To check controller navigation without a controller, `--demo-keys` replays inputs and works with `--screenshot`:
 
@@ -250,7 +265,7 @@ Roblox 2016 Xbox Client is an unofficial fan project. It is not affiliated with,
 
 The bundled Roblox logo files, game thumbnails, reference captures, 2016 video, menu theme, and UI sound recordings remain the property of their respective owners. They are not covered by this project's source license. Check that you have the right to redistribute the bundled 2016 media before publishing a fork.
 
-Nothing in this project bypasses anti-cheat, DRM, or account security. The app uses Roblox's public web APIs, an ephemeral WebKitGTK login window, and Sober's documented launch URI.
+Nothing in this project bypasses anti-cheat, DRM, or account security. The app uses Roblox's public web APIs, the Roblox login page in a temporary browser profile, and Sober's documented launch URI.
 
 ## Credits
 

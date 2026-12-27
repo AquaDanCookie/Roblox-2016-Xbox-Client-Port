@@ -11,8 +11,7 @@ pub struct InstanceGuard {
 impl InstanceGuard {
     /// Returns `None` when another shell already holds the lock. The kernel
     /// drops an advisory lock when its process exits, so a crash never leaves
-    /// a stale lock behind, and helper processes such as the sign-in window
-    /// never take it.
+    /// a stale lock behind.
     pub fn acquire(state_dir: &Path) -> Option<Self> {
         if let Err(error) = fs::create_dir_all(state_dir) {
             log::warn!(

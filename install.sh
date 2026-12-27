@@ -18,6 +18,40 @@ if [[ ! -x "$binary" ]]; then
     exit 1
 fi
 
+# The program cannot report these itself: without them it never starts.
+package_command() {
+    local ids
+    ids=" $(. /etc/os-release 2>/dev/null && echo "${ID:-} ${ID_LIKE:-}") "
+    case "$ids" in
+        *" arch "*) echo "sudo pacman -S --needed $1" ;;
+        *" debian "* | *" ubuntu "*) echo "sudo apt install $2" ;;
+        *" fedora "* | *" rhel "*) echo "sudo dnf install $3" ;;
+        *suse*) echo "sudo zypper install $4" ;;
+        *) echo "install $1 with your package manager" ;;
+    esac
+}
+linked="$(LC_ALL=C ldd "$binary" 2>&1 || true)"
+if grep -q "version .GLIBC_.* not found" <<<"$linked"; then
+    echo "This build needs a newer glibc than your system has." >&2
+    echo "Update the system, or build from source: cargo build --release" >&2
+    exit 1
+fi
+missing="$(awk '/=> not found/ { print $1 }' <<<"$linked" | sort -u)"
+if [[ -n "$missing" ]]; then
+    echo "The app cannot start because these libraries are missing:" >&2
+    while IFS= read -r library; do
+        case "$library" in
+            libasound.so.2) hint="$(package_command alsa-lib libasound2 alsa-lib libasound2)" ;;
+            libudev.so.1) hint="$(package_command systemd-libs libudev1 systemd-libs libudev1)" ;;
+            libgcc_s.so.1) hint="$(package_command gcc-libs libgcc-s1 libgcc libgcc_s1)" ;;
+            *) hint="find the package that contains it with your package manager" ;;
+        esac
+        echo "  $library: $hint" >&2
+    done <<<"$missing"
+    echo "Install them, then run ./install.sh again." >&2
+    exit 1
+fi
+
 install -Dm755 "$binary" "$bin_dir/roblox-2016-xbox"
 install -Dm644 "$root/packaging/roblox-2016-xbox.desktop" \
     "$applications_dir/roblox-2016-xbox.desktop"
@@ -83,3 +117,5 @@ fi
 echo
 echo "To replace the menu music, sounds or background video, put your files in"
 echo "$data_dir/music, sounds or background."
+echo
+"$bin_dir/roblox-2016-xbox" --check || true

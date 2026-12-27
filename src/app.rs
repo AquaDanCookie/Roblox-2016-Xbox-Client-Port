@@ -10,7 +10,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::api::{Api, ApiError, ApiEvent};
 use crate::audio::{Music, Sfx};
-use crate::auth::{self, AuthState, LoginProcess, Session, SessionStore};
+use crate::auth::{self, AuthState, Session, SessionStore};
 use crate::background;
 use crate::canvas::Canvas;
 use crate::config::{Config, Paths};
@@ -21,11 +21,13 @@ use crate::images::ImageCache;
 use crate::ingame::{ClassicOptions, CursorStyle, InGame, SoberSettings};
 use crate::input::{self, Action, Gamepad};
 use crate::launch::{self, LaunchLog, LaunchRuntime};
+use crate::login_window::{LoginEvent, LoginWindow};
 use crate::models::{
     AuthenticatedUser, AvatarAsset, AvatarAssetType, AvatarBundlesBundle, AvatarScales, BodyColors,
     ChatConversation, ChatMessage, DetailsBundle, EquippedEmote, GameSummary, InventoryItem, Load,
     PlatformOutfitsBundle, ProfileBundle, SortInfo,
 };
+use crate::requirements::{self, Missing};
 use crate::screens::{NavTab, Screen, ScrollDrag};
 use crate::theme;
 use crate::video_background::{self, VideoBackground};
@@ -111,11 +113,12 @@ pub struct App {
     pub api_status: String,
     pub last_api_error: Option<String>,
     pub sober: SoberStatus,
+    pub missing_programs: Vec<Missing>,
     pub auth_state: AuthState,
     pub auth_error: Option<String>,
     pub session: Option<Session>,
     pub session_store: SessionStore,
-    pub login_process: Option<LoginProcess>,
+    pub login_window: Option<LoginWindow>,
     pub auto_screenshot: Option<AutoScreenshot>,
     pub close_after_screenshot: bool,
     pub window_focused: bool,
@@ -760,6 +763,16 @@ impl App {
         );
         let gamepad = Gamepad::new();
         let sober = detect_sober();
+        let missing_programs =
+            requirements::missing_programs(sober.installed || sober.cordial_installed);
+        for item in &missing_programs {
+            log::warn!(
+                "missing {} ({}): {}",
+                item.name,
+                item.needed_for,
+                item.install
+            );
+        }
         let initial_settings_tab = SettingsTab::from_index(config.settings_tab);
         let lock_input = options.lock_input;
         let demo = options.demo;
@@ -965,11 +978,12 @@ impl App {
             api_status: "Idle".to_owned(),
             last_api_error: None,
             sober,
+            missing_programs,
             auth_state: AuthState::SignedOut,
             auth_error: None,
             session: None,
             session_store,
-            login_process: None,
+            login_window: None,
             auto_screenshot: None,
             close_after_screenshot: false,
             window_focused: true,
@@ -1009,6 +1023,7 @@ impl App {
         } else {
             app.try_restore_session();
         }
+        app.announce_missing_programs();
         app
     }
 
@@ -1606,51 +1621,58 @@ impl App {
         }
     }
 
-    pub fn start_webview_login(&mut self) {
-        if self.login_process.is_some() || self.auth_state == AuthState::SigningIn {
+    pub fn start_browser_login(&mut self) {
+        if self.login_window.is_some() || self.auth_state == AuthState::SigningIn {
             return;
         }
-        match auth::spawn_login_helper(&self.paths) {
-            Ok(process) => {
-                self.login_process = Some(process);
+        match LoginWindow::open(&self.paths) {
+            Some(window) => {
+                self.login_window = Some(window);
                 self.auth_state = AuthState::SigningIn;
                 self.auth_error = None;
                 self.toast_silent("Complete sign-in in the Roblox window.");
             }
-            Err(error) => {
+            None => {
                 self.auth_state = AuthState::SignedOut;
-                self.auth_error = Some(error.clone());
-                self.toast(error);
+                self.auth_error = Some(requirements::browser_help());
+                self.toast("Install a web browser to sign in.");
             }
         }
     }
 
-    fn poll_login_process(&mut self) {
-        let Some(process) = &mut self.login_process else {
+    fn poll_login_window(&mut self) {
+        let Some(event) = self.login_window.as_ref().and_then(LoginWindow::poll) else {
             return;
         };
-        let status = match process.child.try_wait() {
-            Ok(Some(status)) => status,
-            Ok(None) => return,
-            Err(error) => {
-                self.login_process = None;
-                self.auth_state = AuthState::SignedOut;
-                self.toast(format!("Sign-in window error: {error}"));
-                return;
+        self.login_window = None;
+        match event {
+            LoginEvent::SignedIn(token) => {
+                self.api.load_account(token, self.api_tx.clone());
             }
-        };
-        let process = self.login_process.take().expect("login process");
-        let token = std::fs::read_to_string(&process.out)
-            .ok()
-            .map(|text| text.trim().to_owned())
-            .filter(|token| !token.is_empty());
-        if status.success()
-            && let Some(token) = token
-        {
-            self.api.load_account(token, self.api_tx.clone());
-        } else {
-            self.auth_state = AuthState::SignedOut;
-            self.toast_silent("Sign-in cancelled.");
+            LoginEvent::Closed => {
+                self.auth_state = AuthState::SignedOut;
+                self.toast_silent("Sign-in cancelled.");
+            }
+            LoginEvent::Failed(error) => {
+                self.auth_state = AuthState::SignedOut;
+                self.auth_error = Some(error);
+                self.toast("Could not open the Roblox sign-in window.");
+            }
+        }
+    }
+
+    /// Diagnostics lists the install commands; a toast is too short for them.
+    fn announce_missing_programs(&mut self) {
+        let names: Vec<&str> = self.missing_programs.iter().map(|item| item.name).collect();
+        if names.is_empty() || self.close_after_screenshot {
+            return;
+        }
+        self.toast_silent(format!(
+            "Not installed: {}. See Settings > Diagnostics.",
+            names.join(", ")
+        ));
+        if let Some(toast) = &mut self.toast {
+            toast.duration = Duration::from_secs(12);
         }
     }
 
@@ -1658,7 +1680,7 @@ impl App {
         self.session = None;
         self.auth_state = AuthState::SignedOut;
         self.auth_error = None;
-        self.login_process = None;
+        self.login_window = None;
         self.session_store.clear();
         self.favorite_states.clear();
         self.favorite_status_requested.clear();
@@ -1763,8 +1785,7 @@ impl App {
         };
         if runtime == LaunchRuntime::None {
             self.launch.phase = LaunchPhase::Failed;
-            self.launch.message =
-                Some("No Roblox runtime is installed. Install Sober or Cordial.".to_owned());
+            self.launch.message = Some(requirements::sober_help());
             return;
         }
 
@@ -4051,7 +4072,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll_login_process();
+        self.poll_login_window();
         self.poll_api();
         if self
             .avatar_refresh_at
@@ -4142,10 +4163,7 @@ fn start_background_video(
         return (None, None);
     };
     if !video_background::ffmpeg_available() {
-        return (
-            None,
-            Some("ffmpeg is not installed. The procedural background is in use.".to_owned()),
-        );
+        return (None, Some(requirements::ffmpeg_help()));
     }
     match VideoBackground::start(&path) {
         Ok(video) => {
@@ -4192,6 +4210,11 @@ fn detect_sober() -> SoberStatus {
             cordial_installed,
         },
     }
+}
+
+pub fn game_runtime_installed() -> bool {
+    let sober = detect_sober();
+    sober.installed || sober.cordial_installed
 }
 
 fn flatpak_installed(id: &str) -> bool {

@@ -52,7 +52,7 @@ pub fn spawn_launch(
         }
         LaunchRuntime::Cordial => Command::new("xdg-open"),
         LaunchRuntime::None => {
-            return Err("No Roblox runtime is installed. Install Sober or Cordial.".to_owned());
+            return Err(crate::requirements::sober_help());
         }
     };
     command

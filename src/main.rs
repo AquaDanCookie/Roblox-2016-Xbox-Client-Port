@@ -14,8 +14,9 @@ mod ingame;
 mod input;
 mod instance;
 mod launch;
-mod login_helper;
+mod login_window;
 mod models;
+mod requirements;
 mod screens;
 mod theme;
 mod util;
@@ -106,6 +107,10 @@ struct Args {
     #[arg(long)]
     reset_ingame: bool,
 
+    /// List missing programs and libraries with install commands, then exit
+    #[arg(long)]
+    check: bool,
+
     /// Delete the saved Roblox session from the keyring and disk, then exit
     #[arg(long)]
     forget_session: bool,
@@ -145,7 +150,7 @@ fn load_icon(bytes: &[u8]) -> egui::IconData {
     }
 }
 
-fn main() -> eframe::Result<()> {
+fn main() {
     let log_paths = config::Paths::new();
     log_paths.ensure_directories();
     let app_log = log_paths.state_dir.join("app.log");
@@ -166,11 +171,10 @@ fn main() -> eframe::Result<()> {
     })))
     .init();
 
-    if std::env::args().any(|arg| arg == "--login-helper") {
-        std::process::exit(login_helper::run());
-    }
-
     let args = Args::parse();
+    if args.check {
+        std::process::exit(requirements::print_check(app::game_runtime_installed()));
+    }
     if args.reset_ingame || args.forget_session {
         // Used by uninstall.sh.
         let mut status = 0;
@@ -213,7 +217,7 @@ fn main() -> eframe::Result<()> {
                 ]);
                 let _ = util::spawn_detached(notify);
                 std::thread::sleep(std::time::Duration::from_millis(200));
-                return Ok(());
+                return;
             }
         }
     } else {
@@ -263,9 +267,24 @@ fn main() -> eframe::Result<()> {
         no_audio: args.no_audio,
     };
 
-    eframe::run_native(
+    // Some missing libraries panic inside the window code instead of returning
+    // an error. A panic on another thread does not close the app.
+    let default_hook = std::panic::take_hook();
+    let main_thread = std::thread::current().id();
+    let panic_log = app_log.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        if std::thread::current().id() == main_thread {
+            requirements::report_fatal(&info.to_string(), &panic_log);
+        }
+    }));
+
+    if let Err(error) = eframe::run_native(
         "Roblox 2016 Xbox",
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, start)))),
-    )
+    ) {
+        requirements::report_fatal(&error.to_string(), &app_log);
+        std::process::exit(1);
+    }
 }

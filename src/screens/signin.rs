@@ -82,7 +82,7 @@ impl App {
             ButtonKind::Primary,
             !busy,
         ) {
-            self.start_webview_login();
+            self.start_browser_login();
         }
 
         if self.paths.sober_cookie_file().is_file()

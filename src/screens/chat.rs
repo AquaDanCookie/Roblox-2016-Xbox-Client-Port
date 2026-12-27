@@ -58,7 +58,7 @@ impl App {
                 ButtonKind::Primary,
                 true,
             ) {
-                self.start_webview_login();
+                self.start_browser_login();
             }
             return;
         };

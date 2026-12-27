@@ -108,7 +108,7 @@ impl App {
             canvas.text(
                 Pos2::new(note.min.x + 24.0, note.min.y + 28.0),
                 Align2::LEFT_TOP,
-                "Sign in with the Roblox login page, or import the existing Sober session.",
+                "Sign in on the Roblox login page, or import the existing Sober session.",
                 20.0,
                 theme::TEXT_SECONDARY,
                 false,
@@ -153,7 +153,7 @@ impl App {
                 ButtonKind::Primary,
                 true,
             ) {
-                self.start_webview_login();
+                self.start_browser_login();
             }
             if self.paths.sober_cookie_file().is_file()
                 && screens::button(
@@ -1026,7 +1026,7 @@ impl App {
             ButtonKind::Secondary,
             true,
         ) {
-            let text = format!(
+            let mut text = format!(
                 "Roblox 2016 Xbox shell {}\nAPI: {}\nLast error: {}\nSober: {}\nConfig: {}\nApp log: {}\n",
                 env!("CARGO_PKG_VERSION"),
                 self.api_status,
@@ -1035,6 +1035,12 @@ impl App {
                 self.paths.config_file().display(),
                 self.paths.state_dir.join("app.log").display()
             );
+            for item in &self.missing_programs {
+                text.push_str(&format!(
+                    "Not installed: {} ({}): {}\n",
+                    item.name, item.needed_for, item.install
+                ));
+            }
             canvas.ui.ctx().copy_text(text);
             self.toast_silent("Diagnostics copied.");
         }
@@ -1054,6 +1060,25 @@ impl App {
             if let Err(error) = open_path(&self.paths.state_dir) {
                 self.toast(error);
             }
+        }
+
+        if !self.missing_programs.is_empty() {
+            subheading(
+                canvas,
+                content.min.x,
+                content.min.y + 530.0,
+                "Not installed",
+            );
+        }
+        for (index, item) in self.missing_programs.iter().enumerate() {
+            canvas.text(
+                Pos2::new(content.min.x, content.min.y + 566.0 + index as f32 * 30.0),
+                Align2::LEFT_CENTER,
+                format!("{} ({}): {}", item.name, item.needed_for, item.install),
+                16.0,
+                theme::TEXT_SECONDARY,
+                false,
+            );
         }
 
         canvas.text(
