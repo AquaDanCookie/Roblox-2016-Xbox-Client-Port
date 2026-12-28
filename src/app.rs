@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::Child;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,7 +9,9 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::api::{Api, ApiError, ApiEvent};
 use crate::audio::{Music, Sfx};
-use crate::auth::{self, AuthState, Session, SessionStore};
+#[cfg(unix)]
+use crate::auth;
+use crate::auth::{AuthState, Session, SessionStore};
 use crate::background;
 use crate::canvas::Canvas;
 use crate::config::{Config, Paths};
@@ -18,9 +19,12 @@ use crate::focus::{Dir, FocusItem, FocusState};
 use crate::glide::Glide;
 use crate::history::PlayHistory;
 use crate::images::ImageCache;
+#[cfg(unix)]
 use crate::ingame::{ClassicOptions, CursorStyle, InGame, SoberSettings};
 use crate::input::{self, Action, Gamepad};
-use crate::launch::{self, LaunchLog, LaunchRuntime};
+#[cfg(unix)]
+use crate::launch::LaunchRuntime;
+use crate::launch::{self, GameProcess, LaunchLog, RUNTIME, RuntimeStatus};
 use crate::login_window::{LoginEvent, LoginWindow};
 use crate::models::{
     AuthenticatedUser, AvatarAsset, AvatarAssetType, AvatarBundlesBundle, AvatarScales, BodyColors,
@@ -51,6 +55,7 @@ pub struct StartOptions {
     pub demo_settings_video: bool,
     pub demo_keys: Option<String>,
     pub demo_pointer: Option<String>,
+    #[cfg(unix)]
     pub import_sober: bool,
     pub no_audio: bool,
 }
@@ -81,12 +86,17 @@ pub struct App {
     pub favorites: FavoritesState,
     pub recent: RecentState,
     pub history: PlayHistory,
+    #[cfg(unix)]
     pub ingame: InGame,
     /// False for screenshot runs, which must not touch Sober's config while
     /// the real shell may have a game running.
+    #[cfg(unix)]
     manages_sober_config: bool,
+    #[cfg(unix)]
     pub sober_settings: Option<Result<SoberSettings, String>>,
+    #[cfg(unix)]
     pub sober_settings_read: Option<Instant>,
+    #[cfg(unix)]
     pub overlay_file_count: usize,
     pub presence_refreshed: Instant,
     pub thumbnail_retry_at: Option<Instant>,
@@ -112,7 +122,7 @@ pub struct App {
     pub screen_changed: bool,
     pub api_status: String,
     pub last_api_error: Option<String>,
-    pub sober: SoberStatus,
+    pub runtime: RuntimeStatus,
     pub missing_programs: Vec<Missing>,
     pub auth_state: AuthState,
     pub auth_error: Option<String>,
@@ -286,7 +296,7 @@ pub struct RecentState {
     pub scroll: f32,
 }
 
-/// What the Launch screen hands to Sober.
+/// What the Launch screen hands to the Roblox runtime.
 #[derive(Clone, Debug, Default)]
 pub struct LaunchTarget {
     pub name: String,
@@ -606,6 +616,8 @@ impl SettingsTab {
             SettingsTab::Account => "Account",
             SettingsTab::Audio => "Audio",
             SettingsTab::Video => "Video",
+            // Windows has no supported way to restyle Roblox itself.
+            SettingsTab::InGame if cfg!(windows) => "Cursor",
             SettingsTab::InGame => "In-Game",
             SettingsTab::Controls => "Controls",
             SettingsTab::Diagnostics => "Diagnostics",
@@ -639,7 +651,7 @@ impl SettingsTab {
             "account" => Some(SettingsTab::Account),
             "audio" => Some(SettingsTab::Audio),
             "video" => Some(SettingsTab::Video),
-            "in-game" | "ingame" => Some(SettingsTab::InGame),
+            "in-game" | "ingame" | "cursor" => Some(SettingsTab::InGame),
             "controls" => Some(SettingsTab::Controls),
             "diagnostics" => Some(SettingsTab::Diagnostics),
             _ => None,
@@ -647,6 +659,9 @@ impl SettingsTab {
     }
 }
 
+/// The account check before a launch reads Sober's session, so Windows never
+/// reaches `SessionUnverified` or `Mismatch`.
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchPhase {
     Checking,
@@ -670,7 +685,7 @@ pub struct LaunchState {
     pub check_requested: bool,
     pub sober_account: Option<AuthenticatedUser>,
     pub session_error: Option<String>,
-    pub child: Option<Child>,
+    pub child: Option<GameProcess>,
     pub log: Option<LaunchLog>,
     pub log_path: Option<PathBuf>,
     pub message: Option<String>,
@@ -717,13 +732,6 @@ pub struct AutoScreenshot {
     pub requested: bool,
 }
 
-pub struct SoberStatus {
-    pub installed: bool,
-    pub version: String,
-    pub detail: String,
-    pub cordial_installed: bool,
-}
-
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, options: StartOptions) -> Self {
         let paths = Paths::new();
@@ -762,9 +770,8 @@ impl App {
             config.ui_sounds
         );
         let gamepad = Gamepad::new();
-        let sober = detect_sober();
-        let missing_programs =
-            requirements::missing_programs(sober.installed || sober.cordial_installed);
+        let runtime = launch::detect();
+        let missing_programs = requirements::missing_programs(runtime.can_launch());
         for item in &missing_programs {
             log::warn!(
                 "missing {} ({}): {}",
@@ -782,11 +789,16 @@ impl App {
         let demo_search_play = options.demo_search_play;
         let demo_settings_video = options.demo_settings_video;
         let demo_keys = options.demo_keys.clone();
+        #[cfg(unix)]
         let import_sober = options.import_sober;
+        #[cfg(windows)]
+        let import_sober = false;
         let session_store = SessionStore::new(paths.clone());
         let mut history = PlayHistory::new(paths.history_dir());
         history.load_for(0);
+        #[cfg(unix)]
         let ingame = InGame::new(&paths);
+        #[cfg(unix)]
         let manages_sober_config = options.screenshot.is_none();
 
         let mut app = Self {
@@ -833,10 +845,15 @@ impl App {
                 scroll: 0.0,
             },
             history,
+            #[cfg(unix)]
             ingame,
+            #[cfg(unix)]
             manages_sober_config,
+            #[cfg(unix)]
             sober_settings: None,
+            #[cfg(unix)]
             sober_settings_read: None,
+            #[cfg(unix)]
             overlay_file_count: 0,
             presence_refreshed: Instant::now(),
             thumbnail_retry_at: None,
@@ -977,7 +994,7 @@ impl App {
             screen_changed: false,
             api_status: "Idle".to_owned(),
             last_api_error: None,
-            sober,
+            runtime,
             missing_programs,
             auth_state: AuthState::SignedOut,
             auth_error: None,
@@ -1016,11 +1033,14 @@ impl App {
             },
             started: Instant::now(),
         };
+        #[cfg(unix)]
         app.prepare_close_on_leave();
         app.apply_start_options(options);
+        #[cfg(unix)]
         if import_sober {
             app.start_sober_import();
-        } else {
+        }
+        if !import_sober {
             app.try_restore_session();
         }
         app.announce_missing_programs();
@@ -1555,12 +1575,9 @@ impl App {
     }
 
     pub fn open_launch(&mut self, target: LaunchTarget, from: Screen) {
-        // Sober may still be open from the previous game. Reap that process
-        // in the background instead of leaving a zombie behind.
-        if let Some(mut child) = self.launch.child.take() {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        // The previous game may still be open.
+        if let Some(game) = self.launch.child.take() {
+            game.release();
         }
         self.launch = LaunchState {
             name: target.name,
@@ -1602,6 +1619,7 @@ impl App {
         }
     }
 
+    #[cfg(unix)]
     pub fn start_sober_import(&mut self) {
         if self.auth_state == AuthState::SigningIn {
             return;
@@ -1744,6 +1762,13 @@ impl App {
                 if self.auth_state == AuthState::Checking {
                     return;
                 }
+                // Windows has no way to ask which account the Roblox app uses.
+                // The log names it once the game has been joined.
+                #[cfg(windows)]
+                {
+                    self.launch.phase = LaunchPhase::Launching;
+                }
+                #[cfg(unix)]
                 if !self.launch.check_requested {
                     self.launch.check_requested = true;
                     match auth::read_sober_token(&self.paths) {
@@ -1776,28 +1801,40 @@ impl App {
     }
 
     fn start_launch_process(&mut self) {
-        let runtime = if self.sober.installed {
-            LaunchRuntime::Sober
-        } else if self.sober.cordial_installed {
-            LaunchRuntime::Cordial
-        } else {
-            LaunchRuntime::None
-        };
-        if runtime == LaunchRuntime::None {
+        // Roblox can be installed while the shell is open.
+        #[cfg(windows)]
+        if !self.runtime.installed {
+            self.runtime = launch::detect();
+        }
+        if !self.runtime.can_launch() {
             self.launch.phase = LaunchPhase::Failed;
-            self.launch.message = Some(requirements::sober_help());
+            self.launch.message = Some(requirements::runtime_help());
             return;
         }
+        #[cfg(unix)]
+        let runtime = if self.runtime.installed {
+            LaunchRuntime::Sober
+        } else {
+            LaunchRuntime::Cordial
+        };
 
         self.music.play_sfx(Sfx::Launch, &self.paths, &self.config);
+        #[cfg(unix)]
         log::info!(
             "launching place {} with {:?}",
             self.launch.root_place_id,
             runtime
         );
+        #[cfg(windows)]
+        log::info!(
+            "launching place {} ({})",
+            self.launch.root_place_id,
+            self.runtime.detail
+        );
         // Sober reads the overlay and its config when it starts, so sync
         // them right before. close_on_leave goes back to Sober's own value
         // when this game ends.
+        #[cfg(unix)]
         if runtime == LaunchRuntime::Sober {
             self.apply_classic_overlay(false);
             if self.manages_sober_config
@@ -1808,7 +1845,10 @@ impl App {
                 log::warn!("Could not set Sober's close_on_leave for this launch: {error}");
             }
         }
+        #[cfg(unix)]
         let log = LaunchLog::snapshot(&self.paths.sober_log_dir());
+        #[cfg(windows)]
+        let log = LaunchLog::start();
         self.launch.log_path = Some(log.path().to_path_buf());
         self.launch.log = Some(log);
 
@@ -1818,6 +1858,7 @@ impl App {
                 game_instance: self.launch.game_instance.as_deref(),
                 access_code: self.launch.access_code.as_deref(),
             },
+            #[cfg(unix)]
             runtime,
         ) {
             Ok(child) => {
@@ -1841,15 +1882,30 @@ impl App {
         let mut result = None;
         if let Some(child) = &mut self.launch.child {
             match child.try_wait() {
-                Ok(Some(status)) => result = Some(status.success()),
+                Ok(Some(success)) => result = Some(success),
                 Ok(None) => {}
-                Err(error) => log::warn!("Could not check the Sober process: {error}"),
+                Err(error) => log::warn!("Could not check the {RUNTIME} process: {error}"),
+            }
+        }
+        #[cfg(windows)]
+        if self.launch.phase == LaunchPhase::Joined
+            && self.launch.last_poll.elapsed() >= Duration::from_secs(1)
+        {
+            // The Roblox app stays open after leaving a game, so its log
+            // tells when the player is done.
+            self.launch.last_poll = Instant::now();
+            if let Some(log) = &mut self.launch.log {
+                log.poll(self.launch.root_place_id);
+                if log.left() {
+                    result = Some(true);
+                }
             }
         }
         let Some(success) = result else {
             return;
         };
         self.launch.child = None;
+        #[cfg(unix)]
         self.restore_sober_close_on_leave();
         if !success
             && matches!(
@@ -1858,10 +1914,7 @@ impl App {
             )
         {
             self.launch.phase = LaunchPhase::Failed;
-            self.launch.message = Some(
-                "Sober exited before the join was confirmed. Check that Sober is installed and signed in."
-                    .to_owned(),
-            );
+            self.launch.message = Some(closed_before_join());
         } else if self.launch.phase == LaunchPhase::Joined {
             // The player left the game (Sober closes on leave when that
             // option is on). Come back to the shell where they started.
@@ -1899,6 +1952,7 @@ impl App {
         });
     }
 
+    #[cfg(unix)]
     pub fn classic_options(&self) -> ClassicOptions {
         ClassicOptions {
             cursor: self.config.classic_cursor,
@@ -1912,6 +1966,7 @@ impl App {
         }
     }
 
+    #[cfg(unix)]
     /// Syncs Sober's asset overlay with the In-Game settings. `announce`
     /// shows the result; launches only report failures.
     pub fn apply_classic_overlay(&mut self, announce: bool) {
@@ -1941,12 +1996,14 @@ impl App {
         }
     }
 
+    #[cfg(unix)]
     /// "Return to this shell when I leave a game". Only games started from
     /// the shell use it; Sober started by itself keeps its own setting.
     pub fn return_to_shell(&self) -> bool {
         self.config.return_to_shell.unwrap_or(true)
     }
 
+    #[cfg(unix)]
     fn restore_sober_close_on_leave(&self) {
         if !self.manages_sober_config {
             return;
@@ -1958,6 +2015,7 @@ impl App {
         }
     }
 
+    #[cfg(unix)]
     /// Runs at startup. Puts back Sober's `close_on_leave` if the shell
     /// quit without restoring it, and moves the old toggle, which earlier
     /// versions wrote straight into Sober's config for every launch, into
@@ -1989,6 +2047,7 @@ impl App {
         self.config.save(&self.paths);
     }
 
+    #[cfg(unix)]
     pub fn refresh_sober_settings(&mut self, force: bool) {
         let stale = self
             .sober_settings_read
@@ -2005,24 +2064,23 @@ impl App {
         let mut failed = false;
         if let Some(child) = &mut self.launch.child {
             match child.try_wait() {
-                Ok(Some(status)) if !status.success() => failed = true,
-                Ok(Some(_)) => exited = true,
+                Ok(Some(false)) => failed = true,
+                Ok(Some(true)) => exited = true,
                 Ok(None) => {}
-                Err(error) => log::warn!("Could not check the Sober process: {error}"),
+                Err(error) => log::warn!("Could not check the {RUNTIME} process: {error}"),
             }
         }
         if failed {
             self.launch.child = None;
+            #[cfg(unix)]
             self.restore_sober_close_on_leave();
             self.launch.phase = LaunchPhase::Failed;
-            self.launch.message = Some(
-                "Sober exited before the join was confirmed. Check that Sober is installed and signed in."
-                    .to_owned(),
-            );
+            self.launch.message = Some(closed_before_join());
             return;
         }
         if exited {
             self.launch.child = None;
+            #[cfg(unix)]
             self.restore_sober_close_on_leave();
         }
 
@@ -2034,8 +2092,8 @@ impl App {
         if let Some(log) = &self.launch.log {
             self.launch.log_path = Some(log.path().to_path_buf());
         }
-        let crashed = self.launch.log.as_ref().is_some_and(|log| log.crashed());
-        if crashed {
+        #[cfg(unix)]
+        if self.launch.log.as_ref().is_some_and(|log| log.crashed()) {
             log::warn!(
                 "Sober crashed while loading place {}",
                 self.launch.root_place_id
@@ -2050,7 +2108,7 @@ impl App {
         if joined {
             log::info!("launch joined place {}", self.launch.root_place_id);
             self.launch.phase = LaunchPhase::Joined;
-            self.launch.message = Some("Sober confirmed the join.".to_owned());
+            self.launch.message = Some(format!("{RUNTIME} confirmed the join."));
             self.record_play();
             return;
         }
@@ -2058,10 +2116,13 @@ impl App {
         if self.launch.started.elapsed() >= Duration::from_secs(90) {
             log::warn!("launch timed out for place {}", self.launch.root_place_id);
             self.launch.phase = LaunchPhase::Failed;
-            self.launch.message = Some(
+            self.launch.message = Some(if cfg!(windows) {
+                "Roblox was started, but no join was confirmed within 90 seconds. It may be updating, asking you to sign in, or showing an error."
+                    .to_owned()
+            } else {
                 "Sober launched, but no join was confirmed within 90 seconds. Check the Sober log."
-                    .to_owned(),
-            );
+                    .to_owned()
+            });
         }
     }
 
@@ -2070,10 +2131,8 @@ impl App {
         self.launch.check_requested = false;
         self.launch.sober_account = None;
         self.launch.session_error = None;
-        if let Some(mut child) = self.launch.child.take() {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        if let Some(game) = self.launch.child.take() {
+            game.release();
         }
         self.launch.log = None;
         self.launch.log_path = None;
@@ -2087,8 +2146,8 @@ impl App {
         self.launch.message = None;
     }
 
-    pub fn open_sober(&mut self) {
-        if let Err(error) = launch::open_sober() {
+    pub fn open_runtime(&mut self) {
+        if let Err(error) = launch::open_runtime() {
             self.toast(error);
         }
     }
@@ -2304,6 +2363,7 @@ impl App {
             Screen::Search => self.maybe_search(),
             Screen::Favorites => self.ensure_favorites(),
             Screen::Recent => self.ensure_recent(),
+            #[cfg(unix)]
             Screen::Settings if self.settings.tab == SettingsTab::InGame => {
                 self.refresh_sober_settings(false);
             }
@@ -3242,6 +3302,7 @@ impl App {
                         }
                     }
                 }
+                #[cfg(unix)]
                 ApiEvent::SoberAccount { result } => match result {
                     Ok(account) => {
                         log::info!("Sober account check ok for launch");
@@ -4012,6 +4073,7 @@ fn parse_points(text: &str) -> Vec<DemoInput> {
         .collect()
 }
 
+#[cfg(unix)]
 impl Drop for App {
     /// With the shell gone there is nothing to return to, so Sober gets its
     /// own close_on_leave back even while a game is still running.
@@ -4177,54 +4239,23 @@ fn start_background_video(
     }
 }
 
-fn detect_sober() -> SoberStatus {
-    let cordial_installed = flatpak_installed("io.github.luohua97.Cordial");
-    let output = std::process::Command::new("flatpak")
-        .args(["info", "org.vinegarhq.Sober"])
-        .output();
-    match output {
-        Ok(output) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let version = text
-                .lines()
-                .find_map(|line| line.trim().strip_prefix("Version:"))
-                .map(|value| value.trim().to_owned())
-                .unwrap_or_default();
-            SoberStatus {
-                installed: true,
-                version,
-                detail: "Sober Flatpak detected".to_owned(),
-                cordial_installed,
-            }
-        }
-        Ok(_) => SoberStatus {
-            installed: false,
-            version: String::new(),
-            detail: "Sober Flatpak not installed".to_owned(),
-            cordial_installed,
-        },
-        Err(error) => SoberStatus {
-            installed: false,
-            version: String::new(),
-            detail: format!("Could not run flatpak: {error}"),
-            cordial_installed,
-        },
+fn closed_before_join() -> String {
+    format!(
+        "{RUNTIME} exited before the join was confirmed. Check that {RUNTIME} is installed and signed in."
+    )
+}
+
+/// Links can come from Roblox's servers. Windows would open a file or start
+/// a program for some of them, so only web addresses get through.
+#[cfg(windows)]
+pub fn open_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(format!("not a web address: {url}"));
     }
+    crate::windows::open(url).map_err(|error| format!("could not open {url}: {error}"))
 }
 
-pub fn game_runtime_installed() -> bool {
-    let sober = detect_sober();
-    sober.installed || sober.cordial_installed
-}
-
-fn flatpak_installed(id: &str) -> bool {
-    std::process::Command::new("flatpak")
-        .args(["info", id])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
-}
-
+#[cfg(unix)]
 pub fn open_url(url: &str) -> Result<(), String> {
     let mut command = std::process::Command::new("xdg-open");
     command.arg(url);

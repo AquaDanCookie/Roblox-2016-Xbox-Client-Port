@@ -4,6 +4,7 @@ use crate::app::{App, SettingsTab};
 use crate::audio::Sfx;
 use crate::canvas::{Canvas, FOCUS_INSET};
 use crate::config::open_path;
+use crate::launch::RUNTIME;
 use crate::screens::{self, ButtonKind};
 use crate::theme;
 
@@ -108,7 +109,11 @@ impl App {
             canvas.text(
                 Pos2::new(note.min.x + 24.0, note.min.y + 28.0),
                 Align2::LEFT_TOP,
-                "Sign in on the Roblox login page, or import the existing Sober session.",
+                if cfg!(windows) {
+                    "Sign in on the Roblox login page. It opens in a window of its own."
+                } else {
+                    "Sign in on the Roblox login page, or import the existing Sober session."
+                },
                 20.0,
                 theme::TEXT_SECONDARY,
                 false,
@@ -116,7 +121,11 @@ impl App {
             canvas.text(
                 Pos2::new(note.min.x + 24.0, note.min.y + 66.0),
                 Align2::LEFT_TOP,
-                "The Sober import is read-only. The app stores its own session.",
+                if cfg!(windows) {
+                    "This is for the shell only. Games use the account in the Roblox app."
+                } else {
+                    "The Sober import is read-only. The app stores its own session."
+                },
                 18.0,
                 theme::TEXT_MUTED,
                 false,
@@ -155,6 +164,7 @@ impl App {
             ) {
                 self.start_browser_login();
             }
+            #[cfg(unix)]
             if self.paths.sober_cookie_file().is_file()
                 && screens::button(
                     canvas,
@@ -245,7 +255,11 @@ impl App {
         canvas.text(
             Pos2::new(content.min.x, content.min.y + 340.0),
             Align2::LEFT_TOP,
-            "Signed in through the Roblox login window or a read-only Sober import.",
+            if cfg!(windows) {
+                "Signed in through the Roblox login window. Games use the account in the Roblox app."
+            } else {
+                "Signed in through the Roblox login window or a read-only Sober import."
+            },
             16.0,
             theme::TEXT_MUTED,
             false,
@@ -550,6 +564,56 @@ impl App {
         );
     }
 
+    #[cfg(windows)]
+    fn show_ingame(&mut self, canvas: &mut Canvas, content: Rect) {
+        heading(canvas, content, "Cursor");
+        let left = content.min.x;
+        let width = content.width() - ROW_PAD;
+        let row = toggle(
+            canvas,
+            "settings:shell-cursor",
+            left,
+            content.min.y + 70.0,
+            width,
+            "Classic arrow cursor in this menu",
+            Some("The 2014-2021 Roblox arrow. It switches colour over things you can click."),
+            self.config.shell_classic_cursor,
+        );
+        if row.activated {
+            self.config.shell_classic_cursor = !self.config.shell_classic_cursor;
+            self.config.save(&self.paths);
+        }
+        let black = choice(
+            canvas,
+            "settings:cursor-black",
+            left + 44.0,
+            row.next,
+            "Black arrow",
+            !self.config.classic_cursor_white,
+        );
+        let white = choice(
+            canvas,
+            "settings:cursor-white",
+            left + 290.0,
+            row.next,
+            "White arrow",
+            self.config.classic_cursor_white,
+        );
+        if black.activated || white.activated {
+            self.config.classic_cursor_white = white.activated;
+            self.config.shell_classic_cursor = true;
+            self.config.save(&self.paths);
+        }
+        description(
+            canvas,
+            left,
+            black.next + 10.0,
+            900.0,
+            "Roblox for Windows has no supported way to change its own cursor, fonts or menus, so games keep their current look.",
+        );
+    }
+
+    #[cfg(unix)]
     fn show_ingame(&mut self, canvas: &mut Canvas, content: Rect) {
         heading(canvas, content, "In-Game");
         let left = content.min.x;
@@ -791,6 +855,7 @@ impl App {
         );
     }
 
+    #[cfg(unix)]
     fn finish_sober_change(&mut self, result: Result<(), String>) {
         match result {
             Ok(()) => {
@@ -966,14 +1031,18 @@ impl App {
             format!("Version: {}", env!("CARGO_PKG_VERSION")),
             format!("API: {}", self.api_status),
             format!("Last error: {last_error}"),
-            if self.sober.installed {
-                format!("Sober: {} ({})", self.sober.version, self.sober.detail)
+            if self.runtime.installed {
+                format!(
+                    "{RUNTIME}: {} ({})",
+                    self.runtime.version, self.runtime.detail
+                )
             } else {
-                format!("Sober: {}", self.sober.detail)
+                format!("{RUNTIME}: {}", self.runtime.detail)
             },
+            #[cfg(unix)]
             format!(
                 "Cordial fallback: {}",
-                if self.sober.cordial_installed {
+                if self.runtime.cordial_installed {
                     "installed"
                 } else {
                     "not installed"
@@ -1027,11 +1096,11 @@ impl App {
             true,
         ) {
             let mut text = format!(
-                "Roblox 2016 Xbox shell {}\nAPI: {}\nLast error: {}\nSober: {}\nConfig: {}\nApp log: {}\n",
+                "Roblox 2016 Xbox shell {}\nAPI: {}\nLast error: {}\n{RUNTIME}: {}\nConfig: {}\nApp log: {}\n",
                 env!("CARGO_PKG_VERSION"),
                 self.api_status,
                 self.last_api_error.as_deref().unwrap_or("none"),
-                self.sober.detail,
+                self.runtime.detail,
                 self.paths.config_file().display(),
                 self.paths.state_dir.join("app.log").display()
             );

@@ -39,7 +39,7 @@ impl VideoBackground {
         let filter = format!(
             "scale={width}:{height}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={width}:{height}"
         );
-        let mut child = Command::new("ffmpeg")
+        let mut child = media_command("ffmpeg")
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -200,8 +200,16 @@ fn average_luma(pixels: &[Color32]) -> f32 {
     }
 }
 
+fn media_command(name: &str) -> Command {
+    #[cfg(windows)]
+    if let Some(program) = crate::requirements::media_program(name) {
+        return crate::util::console_command(program);
+    }
+    crate::util::console_command(name)
+}
+
 fn probe_height(path: &Path) -> Option<usize> {
-    let output = Command::new("ffprobe")
+    let output = media_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -226,7 +234,7 @@ fn probe_height(path: &Path) -> Option<usize> {
 }
 
 pub fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg")
+    media_command("ffmpeg")
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

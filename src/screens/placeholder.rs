@@ -2027,6 +2027,7 @@ impl App {
             self.start_browser_login();
         }
 
+        #[cfg(unix)]
         if self.paths.sober_cookie_file().is_file()
             && screens::button(
                 canvas,

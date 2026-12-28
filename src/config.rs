@@ -124,6 +124,7 @@ pub struct Paths {
     pub project_dir: PathBuf,
 }
 
+#[cfg(unix)]
 fn data_home() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -142,6 +143,11 @@ fn runtime_project_dir() -> PathBuf {
         if let Some(exe_dir) = executable.parent() {
             for candidate in [exe_dir.to_path_buf(), exe_dir.join("../..")] {
                 if candidate.join("assets").is_dir() {
+                    // Windows would turn it into a \\?\ path, which ffmpeg and
+                    // the folder names shown in Settings do not need.
+                    #[cfg(windows)]
+                    return candidate;
+                    #[cfg(unix)]
                     return candidate.canonicalize().unwrap_or(candidate);
                 }
             }
@@ -155,9 +161,12 @@ fn runtime_project_dir() -> PathBuf {
     }
 
     // install.sh copies the release media here for the ~/.local/bin binary.
-    let installed = data_home().join("roblox-2016-xbox/bundled");
-    if installed.join("assets").is_dir() {
-        return installed;
+    #[cfg(unix)]
+    {
+        let installed = data_home().join("roblox-2016-xbox/bundled");
+        if installed.join("assets").is_dir() {
+            return installed;
+        }
     }
 
     std::env::current_exe()
@@ -167,6 +176,28 @@ fn runtime_project_dir() -> PathBuf {
 }
 
 impl Paths {
+    /// Settings follow the user between machines; everything else, including
+    /// the temporary sign-in profile, stays on this one.
+    #[cfg(windows)]
+    pub fn new() -> Self {
+        const FOLDER: &str = "roblox-2016-xbox";
+        let (roaming, local) = match directories::BaseDirs::new() {
+            Some(dirs) => (
+                dirs.config_dir().join(FOLDER),
+                dirs.data_local_dir().join(FOLDER),
+            ),
+            None => (PathBuf::from("."), PathBuf::from(".")),
+        };
+        Self {
+            config_dir: roaming,
+            data_dir: local.join("data"),
+            cache_dir: local.join("cache"),
+            state_dir: local.join("state"),
+            project_dir: runtime_project_dir(),
+        }
+    }
+
+    #[cfg(unix)]
     pub fn new() -> Self {
         let project_dir = runtime_project_dir();
         let project = directories::ProjectDirs::from("io", "local", "roblox-2016-xbox");
@@ -312,6 +343,7 @@ impl Paths {
         self.data_dir.join("history")
     }
 
+    #[cfg(unix)]
     /// Sober's per-user Flatpak folder.
     pub fn sober_root(&self) -> PathBuf {
         let home = std::env::var_os("HOME")
@@ -320,11 +352,13 @@ impl Paths {
         home.join(".var/app/org.vinegarhq.Sober")
     }
 
+    #[cfg(unix)]
     /// Read-only Sober session import.
     pub fn sober_cookie_file(&self) -> PathBuf {
         self.sober_root().join("data/sober/cookies")
     }
 
+    #[cfg(unix)]
     pub fn sober_log_dir(&self) -> PathBuf {
         self.sober_root().join("data/sober/sober_logs")
     }
@@ -352,10 +386,15 @@ pub fn open_path(path: &Path) -> Result<(), String> {
         std::fs::create_dir_all(path)
             .map_err(|error| format!("could not create {}: {error}", path.display()))?;
     }
-    let mut command = std::process::Command::new("xdg-open");
-    command.arg(path);
-    crate::util::spawn_detached(command)
-        .map_err(|error| format!("could not open {}: {error}", path.display()))
+    #[cfg(windows)]
+    let opened = crate::windows::open(path);
+    #[cfg(unix)]
+    let opened = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path);
+        crate::util::spawn_detached(command)
+    };
+    opened.map_err(|error| format!("could not open {}: {error}", path.display()))
 }
 
 #[cfg(test)]

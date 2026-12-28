@@ -211,7 +211,7 @@ pub fn browser_help() -> String {
     )
 }
 
-pub fn sober_help() -> String {
+pub fn runtime_help() -> String {
     let flatpak = find_in(&search_path(), "flatpak").is_some();
     format!(
         "Sober is not installed. To install it: {}",

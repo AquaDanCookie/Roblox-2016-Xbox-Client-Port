@@ -2,6 +2,7 @@ use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 
 use crate::app::{App, LaunchPhase};
 use crate::canvas::{Canvas, FOCUS_INSET};
+use crate::launch::RUNTIME;
 use crate::screens::{self, ButtonKind};
 use crate::theme;
 use crate::util;
@@ -29,11 +30,11 @@ impl App {
         canvas.rect_filled(panel, 0, Color32::from_rgba_unmultiplied(41, 41, 41, 230));
 
         let title = match phase {
-            LaunchPhase::Checking => "Checking Sober session...".to_owned(),
-            LaunchPhase::Launching => "Handing off to Sober...".to_owned(),
+            LaunchPhase::Checking => format!("Checking {RUNTIME} session..."),
+            LaunchPhase::Launching => format!("Handing off to {RUNTIME}..."),
             LaunchPhase::Waiting => format!("Joining {name}..."),
             LaunchPhase::Joined => format!("Joined {name}"),
-            LaunchPhase::SessionUnverified => "Sober session could not be verified".to_owned(),
+            LaunchPhase::SessionUnverified => format!("{RUNTIME} session could not be verified"),
             LaunchPhase::Mismatch => "Different account".to_owned(),
             LaunchPhase::Failed => "Launch failed".to_owned(),
         };
@@ -47,18 +48,24 @@ impl App {
 
         let subtitle = match phase {
             LaunchPhase::Checking => {
-                "The shell will use Sober's signed-in account for the game.".to_owned()
+                format!("The shell will use {RUNTIME}'s signed-in account for the game.")
             }
             LaunchPhase::Launching => "Starting the Roblox runtime.".to_owned(),
             LaunchPhase::Waiting => {
-                "Waiting for Sober to confirm the join. This can take up to 90 seconds.".to_owned()
+                format!("Waiting for {RUNTIME} to confirm the join. This can take up to 90 seconds.")
+            }
+            #[cfg(windows)]
+            LaunchPhase::Joined if self.joined_with_other_account() => {
+                "Roblox joined with a different account than the one signed in here. Switch to Roblox to play, or return to the shell.".to_owned()
             }
             LaunchPhase::Joined => {
-                "Sober has the game. Switch to Sober to play, or return to the shell.".to_owned()
+                format!(
+                    "{RUNTIME} has the game. Switch to {RUNTIME} to play, or return to the shell."
+                )
             }
             LaunchPhase::SessionUnverified => {
                 self.launch.session_error.clone().unwrap_or_else(|| {
-                    "Sober is not signed in. Open Sober, sign in, then retry.".to_owned()
+                    format!("{RUNTIME} is not signed in. Open {RUNTIME}, sign in, then retry.")
                 })
             }
             LaunchPhase::Mismatch => {
@@ -74,7 +81,7 @@ impl App {
                     .map(|account| account.display().to_owned())
                     .unwrap_or_else(|| "unknown".to_owned());
                 format!(
-                    "The shell is signed in as {app}. Sober is signed in as {sober}. Launching will join as {sober}."
+                    "The shell is signed in as {app}. {RUNTIME} is signed in as {sober}. Launching will join as {sober}."
                 )
             }
             LaunchPhase::Failed => self
@@ -94,7 +101,7 @@ impl App {
         if let Some(path) = &self.launch.log_path
             && matches!(phase, LaunchPhase::Failed | LaunchPhase::Waiting)
         {
-            let text = format!("Sober log: {}", path.display());
+            let text = format!("{RUNTIME} log: {}", path.display());
             let text = util::truncate_to_width(&text, 800.0, |value| {
                 canvas.text_width(value, 14.0, false)
             });
@@ -142,11 +149,15 @@ impl App {
                     canvas,
                     "launch:failed-open",
                     secondary,
-                    "Open Sober",
+                    &if cfg!(windows) && !self.runtime.installed {
+                        format!("Get {RUNTIME}")
+                    } else {
+                        format!("Open {RUNTIME}")
+                    },
                     ButtonKind::Secondary,
                     true,
                 ) {
-                    self.open_sober();
+                    self.open_runtime();
                 }
                 if screens::button(
                     canvas,
@@ -175,11 +186,11 @@ impl App {
                     canvas,
                     "launch:open",
                     secondary,
-                    "Open Sober",
+                    &format!("Open {RUNTIME}"),
                     ButtonKind::Secondary,
                     true,
                 ) {
-                    self.open_sober();
+                    self.open_runtime();
                 }
                 if screens::button(
                     canvas,
@@ -198,7 +209,7 @@ impl App {
                     canvas,
                     "launch:mismatch-launch",
                     primary,
-                    "Launch as Sober",
+                    &format!("Launch as {RUNTIME}"),
                     ButtonKind::Primary,
                     true,
                 ) {
@@ -219,6 +230,13 @@ impl App {
         }
     }
 
+    #[cfg(windows)]
+    fn joined_with_other_account(&self) -> bool {
+        let joined = self.launch.log.as_ref().and_then(|log| log.user_id());
+        let shell = self.session.as_ref().map(|session| session.user.id);
+        matches!((joined, shell), (Some(joined), Some(shell)) if joined != shell)
+    }
+
     /// The 2016 loading screen: game name at the bottom left, a ring
     /// spinner at the bottom right and Cancel at the top right.
     fn show_loading(&mut self, canvas: &mut Canvas, name: &str) {
@@ -226,15 +244,15 @@ impl App {
         if let Some(at) = self.launch.cancel_at
             && at.elapsed().as_secs_f32() >= CANCEL_SECONDS
         {
-            self.toast_silent("Stopped waiting. Sober may still launch.");
+            self.toast_silent(format!("Stopped waiting. {RUNTIME} may still launch."));
             self.leave_launch();
             return;
         }
 
         let status = match self.launch.phase {
-            LaunchPhase::Checking => "Checking Sober session...",
-            LaunchPhase::Launching => "Starting Sober...",
-            _ => "Joining... this can take up to 90 seconds.",
+            LaunchPhase::Checking => format!("Checking {RUNTIME} session..."),
+            LaunchPhase::Launching => format!("Starting {RUNTIME}..."),
+            _ => "Joining... this can take up to 90 seconds.".to_owned(),
         };
         let title =
             util::truncate_to_width(name, 1300.0, |text| canvas.text_width(text, 56.0, true));

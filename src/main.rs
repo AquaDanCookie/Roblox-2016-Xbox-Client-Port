@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod api;
 mod app;
 mod audio;
@@ -10,17 +12,24 @@ mod focus;
 mod glide;
 mod history;
 mod images;
+#[cfg(unix)]
 mod ingame;
 mod input;
 mod instance;
 mod launch;
 mod login_window;
 mod models;
+#[cfg(unix)]
+mod requirements;
+#[cfg(windows)]
+#[path = "requirements_windows.rs"]
 mod requirements;
 mod screens;
 mod theme;
 mod util;
 mod video_background;
+#[cfg(windows)]
+mod windows;
 
 use clap::Parser;
 use eframe::egui;
@@ -91,6 +100,7 @@ struct Args {
     #[arg(long, value_name = "POINTS")]
     demo_pointer: Option<String>,
 
+    #[cfg(unix)]
     /// Import the existing Sober session once at startup (read-only)
     #[arg(long)]
     import_sober: bool,
@@ -103,6 +113,7 @@ struct Args {
     #[arg(long, hide = true)]
     allow_multiple: bool,
 
+    #[cfg(unix)]
     /// Remove the files this app placed in Sober's asset overlay, then exit
     #[arg(long)]
     reset_ingame: bool,
@@ -151,6 +162,8 @@ fn load_icon(bytes: &[u8]) -> egui::IconData {
 }
 
 fn main() {
+    #[cfg(windows)]
+    windows::attach_parent_console();
     let log_paths = config::Paths::new();
     log_paths.ensure_directories();
     let app_log = log_paths.state_dir.join("app.log");
@@ -173,8 +186,15 @@ fn main() {
 
     let args = Args::parse();
     if args.check {
-        std::process::exit(requirements::print_check(app::game_runtime_installed()));
+        std::process::exit(requirements::print_check(launch::detect().can_launch()));
     }
+    #[cfg(windows)]
+    if args.forget_session {
+        auth::SessionStore::new(log_paths.clone()).clear();
+        println!("Removed the saved Roblox session.");
+        return;
+    }
+    #[cfg(unix)]
     if args.reset_ingame || args.forget_session {
         // Used by uninstall.sh.
         let mut status = 0;
@@ -210,13 +230,20 @@ fn main() {
             None => {
                 eprintln!("Roblox 2016 Xbox is already running.");
                 // Launched from the app menu there is no terminal to read.
-                let mut notify = std::process::Command::new("notify-send");
-                notify.args([
-                    "--app-name=Roblox 2016 Xbox",
-                    "Roblox 2016 Xbox is already running.",
-                ]);
-                let _ = util::spawn_detached(notify);
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                #[cfg(unix)]
+                {
+                    let mut notify = std::process::Command::new("notify-send");
+                    notify.args([
+                        "--app-name=Roblox 2016 Xbox",
+                        "Roblox 2016 Xbox is already running.",
+                    ]);
+                    let _ = util::spawn_detached(notify);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                #[cfg(windows)]
+                if !windows::stderr_is_visible() {
+                    windows::message_box("Roblox 2016 Xbox is already running.", false);
+                }
                 return;
             }
         }
@@ -263,6 +290,7 @@ fn main() {
         demo_settings_video: args.demo_settings_video,
         demo_keys: args.demo_keys,
         demo_pointer: args.demo_pointer,
+        #[cfg(unix)]
         import_sober: args.import_sober,
         no_audio: args.no_audio,
     };

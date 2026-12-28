@@ -59,6 +59,7 @@ impl App {
         let busy = matches!(self.auth_state, AuthState::SigningIn | AuthState::Checking);
         let create = Rect::from_center_size(Pos2::new(960.0, 756.0), Vec2::new(352.0, 52.0));
         let sign_in = Rect::from_center_size(Pos2::new(960.0, 862.0), Vec2::new(220.0, 52.0));
+        #[cfg(unix)]
         let sober = Rect::from_center_size(Pos2::new(960.0, 936.0), Vec2::new(260.0, 36.0));
         let guest = Rect::from_center_size(Pos2::new(960.0, 976.0), Vec2::new(300.0, 36.0));
 
@@ -85,6 +86,7 @@ impl App {
             self.start_browser_login();
         }
 
+        #[cfg(unix)]
         if self.paths.sober_cookie_file().is_file()
             && screens::text_link(canvas, "signin:sober", sober, "Use Sober session", !busy)
         {

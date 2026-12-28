@@ -98,12 +98,12 @@ pub fn install_fonts(ctx: &egui::Context) -> FontInstall {
 
     let noto = load_font(
         "noto",
-        &[PathBuf::from("/usr/share/fonts/noto/NotoSans-Regular.ttf")],
+        &fallback_font("noto/NotoSans-Regular.ttf", "segoeui.ttf"),
         &mut fonts,
     );
     let emoji = load_font(
         "noto_emoji",
-        &[PathBuf::from("/usr/share/fonts/noto/NotoColorEmoji.ttf")],
+        &fallback_font("noto/NotoColorEmoji.ttf", "seguiemj.ttf"),
         &mut fonts,
     );
 
@@ -136,6 +136,19 @@ pub fn install_fonts(ctx: &egui::Context) -> FontInstall {
     FontInstall {
         primary: "Source Sans Pro",
     }
+}
+
+#[cfg(unix)]
+fn fallback_font(linux: &str, _windows: &str) -> [PathBuf; 1] {
+    [PathBuf::from("/usr/share/fonts").join(linux)]
+}
+
+#[cfg(windows)]
+fn fallback_font(_linux: &str, windows: &str) -> Vec<PathBuf> {
+    crate::windows::env_dir("SystemRoot")
+        .map(|root| root.join("Fonts").join(windows))
+        .into_iter()
+        .collect()
 }
 
 fn load_embedded_font(name: &str, bytes: &'static [u8], fonts: &mut FontDefinitions) {

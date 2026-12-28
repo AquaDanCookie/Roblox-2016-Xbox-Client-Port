@@ -21,7 +21,11 @@ use crate::models::{
     UsersResponse, VoiceSettingsResponse, Votes, VotesResponse,
 };
 
-const USER_AGENT: &str = "rbx2016/0.1 (Linux; Wayland; local fan build)";
+const USER_AGENT: &str = if cfg!(windows) {
+    "rbx2016/0.1 (Windows; local fan build)"
+} else {
+    "rbx2016/0.1 (Linux; Wayland; local fan build)"
+};
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ApiError {
@@ -167,6 +171,7 @@ pub enum ApiEvent {
         is_favorited: bool,
         result: Result<(), ApiError>,
     },
+    #[cfg(unix)]
     SoberAccount {
         result: Result<AuthenticatedUser, ApiError>,
     },
@@ -331,6 +336,7 @@ impl Api {
         });
     }
 
+    #[cfg(unix)]
     pub fn check_account(&self, token: String, tx: std::sync::mpsc::Sender<ApiEvent>) {
         let client = self.client.clone();
         self.spawn(async move {

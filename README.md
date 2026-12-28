@@ -5,16 +5,16 @@
 <h1 align="center">Roblox 2016 Xbox Client</h1>
 
 <p align="center">
-  A native Linux reconstruction of the 2016 Roblox Xbox One console shell,
-  written in Rust. It signs in to a real Roblox account, reads live catalog and
-  social data from Roblox's public APIs, and launches real experiences through
-  <a href="https://vinegarhq.org/Sober/">Sober</a>, the Android-compatible
-  Roblox runtime for Linux.
+  A native reconstruction of the 2016 Roblox Xbox One console shell for Linux
+  and Windows, written in Rust. It signs in to a real Roblox account and reads
+  live catalog and social data from Roblox's public APIs. Games open in
+  <a href="https://vinegarhq.org/Sober/">Sober</a> on Linux and in the official
+  Roblox app on Windows.
 </p>
 
 <p align="center">
   <img alt="Rust" src="https://emblem.xdan.cc/badge.svg?label=rust&amp;message=1.95%2B&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%234AA2D2&amp;icon=rust">
-  <img alt="Platform" src="https://emblem.xdan.cc/badge.svg?label=platform&amp;message=Linux&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%234AA2D2&amp;icon=linux">
+  <img alt="Platform: Linux and Windows" src="https://emblem.xdan.cc/badge.svg?label=platform&amp;message=Linux%20%7C%20Windows&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%234AA2D2&amp;icon=linux">
   <img alt="License" src="https://emblem.xdan.cc/badge.svg?label=license&amp;message=MIT%20OR%20Apache-2.0&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%234AA2D2&amp;icon=material-symbols:license">
 </p>
 
@@ -24,7 +24,7 @@
 
 ---
 
-**Status:** working prototype. Sign-in, browsing, search, and the full launch flow have been verified end to end on the release build. See [Known limitations](#known-limitations).
+**Status:** working prototype. Sign-in, browsing, search, and the full launch flow have been verified end to end on the Linux release build. The Windows build is new; see what was tested in [Known limitations](#known-limitations).
 
 This is an unofficial fan project. It is not affiliated with, endorsed by, or supported by Roblox Corporation. Read the [legal and asset notice](#legal-and-asset-notice) before redistributing anything from this repository.
 
@@ -37,34 +37,40 @@ This is an unofficial fan project. It is not affiliated with, endorsed by, or su
 | Game page | Scrolls below Play to the experience's Store, an Information table (visits, content maturity, developer, server size, genre, dates, voice chat and camera support) and its social links. Everything opens in the shell: the full store with pass descriptions and owned passes, the content maturity label, the developer's community and its other experiences, and social links you can copy |
 | Servers | Public servers with player faces, ping and a join button, the servers your friends are in, and the private servers your account can join, each with its owner's picture |
 | Recently Played | Your account's Continue row from Roblox, plus every game joined through the shell, with "Played 2 hours ago" captions |
-| Account | Roblox login page in a temporary window of your installed browser, read-only Sober session import, Secret Service storage, guest browsing, and sign-out |
-| Launch | Verified `roblox://` handoff to Sober, including a chosen public or private server, join confirmation from Sober's log, honest crash and timeout states, and a return to the shell when you leave the game |
-| In-game look | Classic arrow cursor and the 2016 Source Sans font in Roblox's own menus, chat and leaderboard, through Sober's asset overlay. Optional console menus |
+| Account | Roblox login page in a temporary window of your installed browser, read-only Sober session import (Linux), storage in the Secret Service or Windows Credential Manager, guest browsing, and sign-out |
+| Launch | `roblox://` handoff to Sober or the Windows Roblox app, including a chosen public or private server, join confirmation from the log Sober or Roblox writes, separate messages for a failed or timed-out join, and a return to the shell when you leave the game |
+| In-game look (Linux) | Classic arrow cursor and the 2016 Source Sans font in Roblox's own menus, chat and leaderboard, through Sober's asset overlay. Optional console menus |
 | Social | Friends and presence (refreshed every minute), friend profiles, joining a friend's exact server when Roblox shares it, Add Friends, and Roblox platform chat |
 | Avatar | Scrolling inventory categories, packages, platform outfits, build and skin colour controls for mouse or D-pad, and a full-body avatar render |
 | Media | Bundled 2016 background video, menu music, and UI sounds, with user overrides and a generated fallback scene |
 | Input | Keyboard, mouse, and gamepad support through `gilrs` |
-| Operations | Single-instance lock, persistent app log, a no-root install and uninstall, and install commands for your distribution when something is missing |
+| Operations | Single-instance lock, persistent app log, an install and uninstall script without root on Linux, and install commands for your system when something is missing |
 
 The shell does not invent account data, game data, or launch results. Empty, loading, and error states are shown for the live data it fetches.
 
 ## Requirements
 
-- Linux. The project was developed and tested on CachyOS with KDE Plasma Wayland and an NVIDIA GPU.
+- Linux, or 64-bit Windows 10 or 11. The project was developed and tested on CachyOS with KDE Plasma Wayland and an NVIDIA GPU.
 - Rust 1.95 or newer, with edition 2024 support, to build from source. The release download does not need it.
-- Firefox, Chromium or a browser based on either (Chrome, Brave, Edge, Vivaldi, LibreWolf, Floorp, Waterfox, Zen) for signing in. Native, Flatpak and Snap packages are recognised.
-- `ffmpeg` for the video background.
-- [Sober](https://vinegarhq.org/Sober/) from Flathub for game launches.
+- A browser for signing in. On Linux: Firefox, Chromium or a browser based on either (Chrome, Brave, Edge, Vivaldi, LibreWolf, Floorp, Waterfox, Zen), as a native, Flatpak or Snap package. On Windows: Edge, which is already there, or Chrome, Brave, Vivaldi, Firefox, LibreWolf, Floorp, Waterfox or Zen.
+- `ffmpeg` for the video background. On Windows, install it with `winget install --id Gyan.FFmpeg -e` or put `ffmpeg.exe` and `ffprobe.exe` next to `roblox-2016-xbox.exe`.
+- For game launches, [Sober](https://vinegarhq.org/Sober/) from Flathub on Linux, or the [Roblox app](https://www.roblox.com/download) on Windows.
 - A Roblox account for authenticated features. Guest browsing works without one.
 - A gamepad is optional.
 
-The release download needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, or later). To list what is missing on your system, with the command to install it:
+The Linux download needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, or later). To list what is missing on your system, with the command to install it:
 
 ```bash
 ./roblox-2016-xbox --check
 ```
 
-`install.sh` runs the same check. The app also names missing programs on the title screen and lists them in Settings > Diagnostics. If the window cannot open because a system library is missing, a dialog names the package to install.
+In PowerShell on Windows:
+
+```powershell
+.\roblox-2016-xbox.exe --check | Out-Host
+```
+
+`install.sh` runs the same check. The app also names missing programs on the title screen and lists them in Settings > Diagnostics. If the window cannot open on Linux because a system library is missing, a dialog names the package to install.
 
 To build from source on Arch Linux and CachyOS:
 
@@ -81,11 +87,15 @@ sudo apt install build-essential pkg-config libasound2-dev libudev-dev ffmpeg
 
 Install Rust with `rustup` if your distribution package is older than 1.95. Package names differ across distributions.
 
-Install Sober and sign in once:
+On Windows, building needs Rust with the MSVC toolchain and the Visual Studio C++ build tools.
+
+On Linux, install Sober and sign in once:
 
 ```bash
 flatpak install flathub org.vinegarhq.Sober
 ```
+
+On Windows, install the [Roblox app](https://www.roblox.com/download) and sign in once.
 
 ## Build and run
 
@@ -96,11 +106,24 @@ cargo build --release
 ./target/release/roblox-2016-xbox
 ```
 
+On Windows the program is `target\release\roblox-2016-xbox.exe`.
+
 During development, `cargo run --release` starts the same build.
 
 ## Install
 
-`install.sh` installs the app for the current user without root:
+Downloads for both systems are on the [releases page](https://github.com/AquaDanCookie/Roblox-2016-Xbox-Client-Port/releases/latest).
+
+### Windows
+
+1. Download the file ending in `-x86_64-windows.zip` and extract all of it.
+2. Open the extracted folder and run `roblox-2016-xbox.exe`. Keep `assets` next to it.
+
+The exe is not signed, so SmartScreen may warn the first time. Choose "More info", then "Run anyway". There is no installer. To remove the app, sign out in Settings > Account, then delete the folder, `%LOCALAPPDATA%\roblox-2016-xbox` and `%APPDATA%\roblox-2016-xbox`.
+
+### Linux
+
+Download the file ending in `-x86_64-linux.tar.gz`, unpack it and open the folder in a terminal. `install.sh` installs the app for the current user without root:
 
 ```bash
 ./install.sh
@@ -124,15 +147,17 @@ To also sign out and remove all local data:
 ## Use
 
 1. Start the app and press any key, click, or controller button on the title screen.
-2. Sign in on the Roblox login page (its window closes by itself when you are done), import an existing Sober session, or continue as a guest.
+2. Sign in on the Roblox login page (its window closes by itself when you are done), import an existing Sober session (Linux), or continue as a guest.
 3. Browse Home, Games, or Search, then select an experience to open its details. RECENT, next to FAVORITES on the Games screen, lists the games you played lately.
-4. Press Play. The app hands the place ID to Sober and shows Joined only after Sober's log confirms the join. To pick a server instead, press SERVERS and choose JOIN on a public, friend's or private server.
+4. Press Play. The app hands the place ID to Sober, or to the Roblox app on Windows, and shows Joined only after its log confirms the join. To pick a server instead, press SERVERS and choose JOIN on a public, friend's or private server.
 5. Scroll down on a game's page, or move down past Play, for its Store, Information and Social Media. Their entries open popups inside the shell; Back, Esc or a click outside closes them.
-6. Settings contains Account, Audio, Video, In-Game, Controls, and Diagnostics tabs.
+6. Settings contains Account, Audio, Video, In-Game (Cursor on Windows), Controls, and Diagnostics tabs.
 
 The Xbox button prompts used by the original client are hidden in this build. The `...` buttons on Home and Games open the 2016-style sliding category browser.
 
-Session tokens are stored in the system Secret Service. If the Secret Service is unavailable, the app writes a `0600` fallback file under `~/.local/share/roblox-2016-xbox/` and logs a warning. Signing out deletes both the keyring entry and the fallback file. The Sober session import is read-only, and the login window runs your browser with a temporary profile, separate from your own, that is deleted when the window closes.
+On Linux, session tokens are stored in the system Secret Service. If the Secret Service is unavailable, the app writes a `0600` fallback file under `~/.local/share/roblox-2016-xbox/` and logs a warning. On Windows they are stored in Credential Manager. If that fails, or a token is longer than the 2560 bytes it accepts, the app writes a file under `%LOCALAPPDATA%\roblox-2016-xbox\data` that is encrypted for your Windows account. Signing out deletes both the stored entry and the fallback file. The Sober session import is read-only, and the login window runs your browser with a temporary profile, separate from your own, that is deleted when the window closes.
+
+On Windows, games always join with the account that is signed in to the Roblox app. The shell cannot see which one that is before the launch. After the join it compares Roblox's log with its own account and tells you if they differ.
 
 ## Controls
 
@@ -149,6 +174,8 @@ Session tokens are stored in the system Secret Service. If the Secret Service is
 | Screenshot | F12 | View |
 
 ## In-game look
+
+This section applies to Linux. Roblox for Windows has no supported way to replace its cursor, fonts or menus, and this project does not modify the Roblox installation, so on Windows these options are hidden. Settings > Cursor there only changes the arrow in this menu.
 
 Settings > In-Game changes how Roblox itself looks while you play. Everything there goes through Sober's documented [asset overlay](https://vinegarhq.org/Sober/Configuration/TipsAndTricks.html#asset-overlay) and `config.json`. Nothing is injected into the game client.
 
@@ -167,7 +194,7 @@ The leaderboard, player list and Esc menu layouts are Roblox CoreScripts compile
 
 ## Menu video and music
 
-The release bundles the 2016 background video, menu theme, and UI sounds in `assets/`. When you run the binary from the extracted folder, it uses those files directly. `install.sh` copies them to `~/.local/share/roblox-2016-xbox/bundled/` for the desktop launcher and refreshes that copy on every install. Files in the user folders below take priority over the bundled ones.
+The release bundles the 2016 background video, menu theme, and UI sounds in `assets/`. When you run the binary from the extracted folder, it uses those files directly. `install.sh` copies them to `~/.local/share/roblox-2016-xbox/bundled/` for the desktop launcher and refreshes that copy on every install. Files in the user folders below take priority over the bundled ones. On Windows the user folders are in `%LOCALAPPDATA%\roblox-2016-xbox\data` instead of `~/.local/share/roblox-2016-xbox`.
 
 | Asset | Bundled path | User override | Accepted formats |
 |---|---|---|---|
@@ -188,8 +215,12 @@ src/
   api.rs             Roblox web API client
   auth.rs            session storage, Sober import, token validation
   login_window.rs    Roblox login page in a temporary browser profile
+  login_window/      finding and running browsers on Linux and Windows
   requirements.rs    missing programs and libraries, with install commands
-  launch.rs          Sober handoff and join confirmation
+  requirements_windows.rs
+  launch.rs          launch links and private server codes
+  launch/            handoff and join confirmation for Sober and Roblox
+  windows.rs         Windows system calls
   history.rs         local play history for Recently Played
   ingame.rs          Sober asset overlay and config.json options
   audio.rs           menu music and UI sounds
@@ -202,6 +233,7 @@ src/
 assets/              2016 background, music, sounds, fonts, and wordmark
 screenshots/         README screenshots
 packaging/           desktop entry and icons
+build.rs             icon and version details of the Windows exe
 ```
 
 ## Screenshots
@@ -230,6 +262,8 @@ cargo test
 
 The unit tests cover launch URI construction, including private server access codes, join marker matching, wrong-place rejection, crash detection, the Continue row parser, play history, the asset overlay backup and restore, Sober config editing, the classic cursor styles, number formatting, browser detection, reading the session cookie, install commands per distribution, the in-memory audio loop, including loop-point detection and loudness on the bundled theme, the hiss filter, gain ramps and effect tail fades, and the scroller used by the Games columns and the category carousel.
 
+On Windows they also cover Roblox's log format, following the player process, stored sessions, and closing a browser with everything it started.
+
 One more test opens each installed browser on the Roblox login page and checks that the shell can read its cookies. It needs a display and a network connection:
 
 ```bash
@@ -242,7 +276,7 @@ To check controller navigation without a controller, `--demo-keys` replays input
 ./roblox-2016-xbox --screen avatar-build --demo-keys down,down,down,down,left,left --screenshot /tmp/build.png --wait 10
 ```
 
-`--demo-pointer` does the same for the mouse, one step per frame: canvas points `x,y`, wheel notches `w:dx,dy`, trackpad swipes `t:dx,dy`, or `-` to wait a frame. Real mouse input is ignored while it runs. `--screen loading` shows the launch screen without starting Sober.
+`--demo-pointer` does the same for the mouse, one step per frame: canvas points `x,y`, wheel notches `w:dx,dy`, trackpad swipes `t:dx,dy`, or `-` to wait a frame. Real mouse input is ignored while it runs. `--screen loading` shows the launch screen without starting a game.
 
 ```bash
 ./roblox-2016-xbox --screen browse --demo-pointer "900,400;w:0,-1;-;-;w:0,-1" --screenshot /tmp/carousel.png --wait 8
@@ -251,11 +285,14 @@ To check controller navigation without a controller, `--demo-keys` replays input
 ## Known limitations
 
 - The 2016 shell and its assets were not available during development, so the interface is a reconstruction from reference captures, not a decompilation or a C++ port. Layout and behavior are close, but not pixel-identical on every display.
-- Game execution depends on Sober. The shell does not render Roblox itself and does not implement the retired 2016 Xbox Live backend.
-- In-game, only the cursor, fonts and textures can be restyled. The leaderboard, player list and Esc menu keep Roblox's current layout.
+- Game execution depends on Sober or, on Windows, the official Roblox app. The shell does not render Roblox itself and does not implement the retired 2016 Xbox Live backend.
+- In-game, only the cursor, fonts and textures can be restyled, and only on Linux. The leaderboard, player list and Esc menu keep Roblox's current layout.
 - The bundled 2016 video, menu theme, UI sound recordings, game thumbnails, and reference captures are copyrighted. They remain the property of their respective owners and are not covered by the project's source license. The fallback scene is generated, not the original 3D scene.
 - Gamepad support is implemented but has not been tested on physical hardware.
 - Voice chat, Xbox Live party features, purchases (including game passes and private servers), trades, and the 3D avatar editor are not implemented.
+- The Windows build ran in GitHub's Windows runner, which has no graphics card: the window, live catalog, background video, storing a test value in Credential Manager, and opening the login page in Chrome, Edge and Firefox without signing in. Handing a game to the installed Roblox app was tried there too, but Roblox does not stay open on that machine. Joining and leaving were only tested with a stand-in program that writes the same log lines. A real sign-in, a real join, sound and a controller have not been tested on Windows.
+- On Windows, the join check depends on lines Roblox writes to its log. If Roblox changes them, the shell reports that no join was confirmed even though the game opened.
+- The Microsoft Store version of Roblox is recognised, but has not been tested.
 - The project has been tested on one Linux setup (CachyOS, KDE Wayland, NVIDIA). Other compositors, GPUs, and distributions may need adjustments.
 - The screenshots show no account or friend data. Player faces in the Servers screenshot are anonymous avatars from public servers; signed out, the rows show placeholder figures instead.
 
@@ -265,7 +302,7 @@ Roblox 2016 Xbox Client is an unofficial fan project. It is not affiliated with,
 
 The bundled Roblox logo files, game thumbnails, reference captures, 2016 video, menu theme, and UI sound recordings remain the property of their respective owners. They are not covered by this project's source license. Check that you have the right to redistribute the bundled 2016 media before publishing a fork.
 
-Nothing in this project bypasses anti-cheat, DRM, or account security. The app uses Roblox's public web APIs, the Roblox login page in a temporary browser profile, and Sober's documented launch URI.
+Nothing in this project bypasses anti-cheat, DRM, or account security. The app uses Roblox's public web APIs, the Roblox login page in a temporary browser profile, and the `roblox://` launch URI.
 
 ## Credits
 

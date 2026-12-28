@@ -8,7 +8,11 @@ use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 use reqwest::Client;
 use tokio::runtime::Handle;
 
-const USER_AGENT: &str = "rbx2016/0.1 (Linux; Wayland; local fan build)";
+const USER_AGENT: &str = if cfg!(windows) {
+    "rbx2016/0.1 (Windows; local fan build)"
+} else {
+    "rbx2016/0.1 (Linux; Wayland; local fan build)"
+};
 
 /// GPU memory kept for thumbnails before the least recently drawn ones are
 /// dropped. A full games page needs well under half of this.
