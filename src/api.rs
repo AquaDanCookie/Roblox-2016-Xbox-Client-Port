@@ -9,14 +9,16 @@ use tokio::runtime::{Handle, Runtime};
 
 use crate::models::{
     AssetThumbnail, AssetThumbnailsResponse, AuthenticatedUser, AvatarBundle, AvatarBundlesBundle,
-    AvatarDetails, BatchThumbnailsResponse, BodyColors, ChatConversation, ChatMessage,
-    CountResponse, CurrencyResponse, DetailsBundle, FavoriteGameEntry, FavoritesResponse, Friend,
-    FriendsResponse, GameDetails, GameFavoriteResponse, GamePass, GamePassEntry,
-    GamePassesResponse, GameSummary, GamesResponse, GroupBundle, GroupGamesResponse, GroupResponse,
+    AvatarDetails, BadgesResponse, BatchThumbnailsResponse, BodyColors, ChatConversation,
+    ChatMessage, Community, CountResponse, CreatedGames, CurrencyResponse, DetailsBundle,
+    FavoriteGameEntry, FavoritesResponse, Friend, FriendsResponse, GameDetails,
+    GameFavoriteResponse, GamePass, GamePassEntry, GamePassesResponse, GameSummary, GamesResponse,
+    GroupBundle, GroupGameEntry, GroupGamesResponse, GroupResponse, GroupRolesResponse,
     InventoryBundle, InventoryItem, InventoryResponse, Load, MediaItem, MediaResponse,
-    PlaceUniverseResponse, PlatformOutfit, PlatformOutfitsBundle, Presence, PresenceResponse,
-    PrivateServersResponse, ProfileBundle, PublicProfile, RawSort, SearchResponse, ServerJoin,
-    ServerKind, ServerPage, ServerPlayer, ServerRow, ServersResponse, SocialLink,
+    PlaceUniverseResponse, PlatformOutfit, PlatformOutfitsBundle, PlayerBadge, Presence,
+    PresenceResponse, PrivateServersResponse, ProfileBundle, ProfileFriend, ProfilePart,
+    PublicProfile, RawSort, RecentGames, SearchLandingResponse, SearchResponse, ServerJoin,
+    ServerKind, ServerPage, ServerPlayer, ServerRow, ServersResponse, Shared, SocialLink,
     SocialLinksResponse, SortContentResponse, SortIdsResponse, SortInfo, SortsResponse,
     UsersResponse, VoiceSettingsResponse, Votes, VotesResponse,
 };
@@ -74,6 +76,8 @@ pub enum ApiEvent {
         ids: Vec<u64>,
         result: Result<HashMap<u64, String>, ApiError>,
     },
+    /// Live player counts by universe ID.
+    PlayerCounts(Result<HashMap<u64, u64>, ApiError>),
     Search {
         query: String,
         result: Result<Vec<GameSummary>, ApiError>,
@@ -88,7 +92,9 @@ pub enum ApiEvent {
     },
     RecentlyPlayed {
         user_id: u64,
-        result: Result<Vec<GameSummary>, ApiError>,
+        result: Result<RecentGames, ApiError>,
+        /// Joins found in the runtime's logs, by universe ID.
+        joins: HashMap<u64, u64>,
     },
     Authenticated {
         token: String,
@@ -116,6 +122,10 @@ pub enum ApiEvent {
     Profile {
         user_id: u64,
         result: Result<ProfileBundle, ApiError>,
+    },
+    ProfilePart {
+        user_id: u64,
+        part: ProfilePart,
     },
     UsernameResolved {
         query: String,
@@ -246,6 +256,19 @@ impl Api {
         });
     }
 
+    pub fn load_player_counts(&self, ids: Vec<u64>, tx: std::sync::mpsc::Sender<ApiEvent>) {
+        let client = self.client.clone();
+        self.spawn(async move {
+            let result = fetch_game_summaries(&client, &ids).await.map(|games| {
+                games
+                    .into_iter()
+                    .filter_map(|game| Some((game.universe_id, game.player_count?)))
+                    .collect()
+            });
+            let _ = tx.send(ApiEvent::PlayerCounts(result));
+        });
+    }
+
     pub fn search(&self, query: String, tx: std::sync::mpsc::Sender<ApiEvent>) {
         let client = self.client.clone();
         let session = self.session_id.to_string();
@@ -318,13 +341,20 @@ impl Api {
         &self,
         token: String,
         user_id: u64,
+        log_dirs: Vec<std::path::PathBuf>,
         tx: std::sync::mpsc::Sender<ApiEvent>,
     ) {
         let client = self.client.clone();
         let session = self.session_id.to_string();
         self.spawn(async move {
+            let logs =
+                tokio::task::spawn_blocking(move || crate::launch::read_joins(&log_dirs, user_id));
             let result = fetch_recently_played(&client, &token, &session).await;
-            let _ = tx.send(ApiEvent::RecentlyPlayed { user_id, result });
+            let _ = tx.send(ApiEvent::RecentlyPlayed {
+                user_id,
+                result,
+                joins: logs.await.unwrap_or_default(),
+            });
         });
     }
 
@@ -396,6 +426,79 @@ impl Api {
         self.spawn(async move {
             let result = fetch_profile(&client, user_id).await;
             let _ = tx.send(ApiEvent::Profile { user_id, result });
+        });
+    }
+
+    /// The parts of a profile anyone can see. Each arrives as its own event.
+    pub fn load_public_profile_parts(&self, user_id: u64, tx: std::sync::mpsc::Sender<ApiEvent>) {
+        let client = self.client.clone();
+        self.spawn(async move {
+            let send = |part| {
+                let _ = tx.send(ApiEvent::ProfilePart { user_id, part });
+            };
+            tokio::join!(
+                async {
+                    match fetch_user_headshots(&client, &[user_id]).await {
+                        Ok(mut urls) => {
+                            if let Some(url) = urls.remove(&user_id) {
+                                send(ProfilePart::Headshot(url));
+                            }
+                        }
+                        Err(error) => log::warn!("profile headshot: {}", error.detail()),
+                    }
+                },
+                async {
+                    let result = fetch_communities(&client, user_id).await;
+                    send(ProfilePart::Communities(shared_state(result)));
+                },
+                async {
+                    let result = fetch_user_games(&client, user_id).await;
+                    send(ProfilePart::Experiences(shared_state(result)));
+                },
+                async {
+                    let result = fetch_favorites(&client, user_id).await;
+                    send(ProfilePart::Favorites(shared_state(result)));
+                },
+            );
+        });
+    }
+
+    /// The parts of a profile Roblox only serves to a signed-in session.
+    pub fn load_signed_in_profile_parts(
+        &self,
+        token: String,
+        user_id: u64,
+        tx: std::sync::mpsc::Sender<ApiEvent>,
+    ) {
+        let client = self.client.clone();
+        self.spawn(async move {
+            let send = |part| {
+                let _ = tx.send(ApiEvent::ProfilePart { user_id, part });
+            };
+            tokio::join!(
+                async {
+                    match fetch_presence(&client, &token, &[user_id]).await {
+                        Ok(mut presence) => {
+                            if let Some(presence) = presence.remove(&user_id) {
+                                send(ProfilePart::Presence(presence));
+                            }
+                        }
+                        Err(error) => log::warn!("profile presence: {}", error.detail()),
+                    }
+                },
+                async {
+                    let result = fetch_about(&client, &token, user_id).await;
+                    send(ProfilePart::About(shared_state(result)));
+                },
+                async {
+                    let result = fetch_profile_friends(&client, &token, user_id).await;
+                    send(ProfilePart::Friends(shared_state(result)));
+                },
+                async {
+                    let result = fetch_player_badges(&client, &token, user_id).await;
+                    send(ProfilePart::Badges(shared_state(result)));
+                },
+            );
         });
     }
 
@@ -1459,28 +1562,7 @@ async fn fetch_group(client: &Client, group_id: u64) -> Result<GroupBundle, ApiE
             .and_then(|thumb| thumb.image_url)
     });
     let owner = group.owner;
-    let mut games: Vec<(GameSummary, u64)> = games
-        .into_iter()
-        .filter_map(|game| {
-            let place = game.root_place.map(|place| place.id).filter(|id| *id > 0)?;
-            Some((
-                GameSummary {
-                    universe_id: game.id,
-                    root_place_id: place,
-                    name: game.name,
-                    player_count: 0,
-                    up_votes: 0,
-                    down_votes: 0,
-                    is_sponsored: false,
-                    creator_name: group.name.clone(),
-                    genre_l1: String::new(),
-                    content_type: String::new(),
-                },
-                game.visits,
-            ))
-        })
-        .collect();
-    games.sort_by_key(|game| std::cmp::Reverse(game.1));
+    let games = created_games(games, &group.name);
     Ok(GroupBundle {
         id: group.id.max(group_id),
         name: group.name,
@@ -1500,6 +1582,214 @@ async fn fetch_group(client: &Client, group_id: u64) -> Result<GroupBundle, ApiE
         icon_url,
         games,
     })
+}
+
+/// Experiences with their visit counts, most visited first.
+fn created_games(entries: Vec<GroupGameEntry>, creator: &str) -> Vec<(GameSummary, u64)> {
+    let mut games: Vec<(GameSummary, u64)> = entries
+        .into_iter()
+        .filter_map(|game| {
+            let place = game.root_place.map(|place| place.id).filter(|id| *id > 0)?;
+            Some((
+                GameSummary {
+                    universe_id: game.id,
+                    root_place_id: place,
+                    name: game.name,
+                    player_count: None,
+                    up_votes: 0,
+                    down_votes: 0,
+                    is_sponsored: false,
+                    creator_name: creator.to_owned(),
+                    genre_l1: String::new(),
+                    content_type: String::new(),
+                },
+                game.visits,
+            ))
+        })
+        .collect();
+    games.sort_by_key(|game| std::cmp::Reverse(game.1));
+    games
+}
+
+/// The public experiences a person made, up to 200.
+async fn fetch_user_games(client: &Client, user_id: u64) -> Result<CreatedGames, ApiError> {
+    let url = format!("https://games.roblox.com/v2/users/{user_id}/games");
+    let mut entries = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..4 {
+        let mut query = vec![
+            ("accessFilter", "Public".to_owned()),
+            ("limit", "50".to_owned()),
+            ("sortOrder", "Desc".to_owned()),
+        ];
+        if let Some(cursor) = &cursor {
+            query.push(("cursor", cursor.clone()));
+        }
+        let response: GroupGamesResponse = get_json(client, &url, &query).await?;
+        entries.extend(response.data);
+        cursor = response.next_page_cursor.filter(|next| !next.is_empty());
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(CreatedGames {
+        games: created_games(entries, ""),
+        complete: cursor.is_none(),
+    })
+}
+
+/// The communities a person is in, in the order Roblox lists them.
+async fn fetch_communities(client: &Client, user_id: u64) -> Result<Vec<Community>, ApiError> {
+    let response: GroupRolesResponse = get_json(
+        client,
+        &format!("https://groups.roblox.com/v1/users/{user_id}/groups/roles"),
+        &[],
+    )
+    .await?;
+    let ids: Vec<u64> = response.data.iter().map(|entry| entry.group.id).collect();
+    let icons = fetch_icon_urls(
+        client,
+        "https://thumbnails.roblox.com/v1/groups/icons",
+        "groupIds",
+        &ids,
+    )
+    .await;
+    Ok(response
+        .data
+        .into_iter()
+        .map(|entry| Community {
+            id: entry.group.id,
+            icon_url: icons.get(&entry.group.id).cloned(),
+            name: entry.group.name,
+            role: entry.role.name,
+            member_count: entry.group.member_count,
+            verified: entry.group.verified,
+        })
+        .collect())
+}
+
+/// The bio on someone's profile. The public users endpoint no longer
+/// returns it, so it comes from the service behind the profile page.
+async fn fetch_about(client: &Client, token: &str, user_id: u64) -> Result<String, ApiError> {
+    let value: serde_json::Value = post_json_cookie_csrf(
+        client,
+        "https://apis.roblox.com/profile-platform-api/v1/profiles/get",
+        token,
+        &serde_json::json!({
+            "profileId": user_id.to_string(),
+            "profileType": "User",
+            "components": [{ "component": "About" }],
+        }),
+    )
+    .await?;
+    Ok(about_text(&value))
+}
+
+fn about_text(value: &serde_json::Value) -> String {
+    value
+        .pointer("/components/About/description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+async fn fetch_profile_friends(
+    client: &Client,
+    token: &str,
+    user_id: u64,
+) -> Result<Vec<ProfileFriend>, ApiError> {
+    let friends = fetch_friends(client, token, user_id).await?;
+    let ids: Vec<u64> = friends.iter().map(|friend| friend.id).collect();
+    // Faces are cosmetic: a failed lookup leaves the default picture.
+    let headshots = fetch_user_headshots(client, &ids)
+        .await
+        .unwrap_or_else(|error| {
+            log::warn!("profile friend headshots: {}", error.detail());
+            HashMap::new()
+        });
+    Ok(friends
+        .into_iter()
+        .map(|friend| ProfileFriend {
+            headshot_url: headshots.get(&friend.id).cloned(),
+            friend,
+        })
+        .collect())
+}
+
+/// The latest badges a person earned in experiences.
+async fn fetch_player_badges(
+    client: &Client,
+    token: &str,
+    user_id: u64,
+) -> Result<Vec<PlayerBadge>, ApiError> {
+    let response: BadgesResponse = get_json_cookie(
+        client,
+        &format!("https://badges.roblox.com/v1/users/{user_id}/badges"),
+        token,
+        &[("limit", "50".to_owned()), ("sortOrder", "Desc".to_owned())],
+    )
+    .await?;
+    let ids: Vec<u64> = response.data.iter().map(|badge| badge.id).collect();
+    let icons = fetch_icon_urls(
+        client,
+        "https://thumbnails.roblox.com/v1/badges/icons",
+        "badgeIds",
+        &ids,
+    )
+    .await;
+    Ok(response
+        .data
+        .into_iter()
+        .map(|badge| PlayerBadge {
+            icon_url: icons.get(&badge.id).cloned(),
+            name: if badge.display_name.trim().is_empty() {
+                badge.name
+            } else {
+                badge.display_name
+            },
+            description: badge.description.trim().to_owned(),
+        })
+        .collect())
+}
+
+/// 150x150 icons from one of the thumbnail endpoints. Icons are cosmetic, so
+/// a failed batch is only logged.
+async fn fetch_icon_urls(
+    client: &Client,
+    url: &str,
+    id_parameter: &str,
+    ids: &[u64],
+) -> HashMap<u64, String> {
+    let mut result = HashMap::new();
+    for chunk in ids.chunks(50) {
+        let id_list = chunk
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        match get_json::<AssetThumbnailsResponse>(
+            client,
+            url,
+            &[
+                (id_parameter, id_list),
+                ("size", "150x150".to_owned()),
+                ("format", "Png".to_owned()),
+            ],
+        )
+        .await
+        {
+            Ok(response) => result.extend(
+                response
+                    .data
+                    .into_iter()
+                    .filter(|thumb| thumb.state == "Completed")
+                    .filter_map(|thumb| Some((thumb.target_id, thumb.image_url?))),
+            ),
+            Err(error) => log::warn!("{url}: {}", error.detail()),
+        }
+    }
+    result
 }
 
 async fn fetch_asset_thumbnails(
@@ -1573,7 +1863,7 @@ async fn fetch_game_summaries(
             universe_id: details.id,
             root_place_id: details.root_place_id,
             name: details.name,
-            player_count: details.playing,
+            player_count: Some(details.playing),
             up_votes: 0,
             down_votes: 0,
             is_sponsored: false,
@@ -1588,8 +1878,59 @@ async fn fetch_game_summaries(
 /// Topic ID of the "Continue" row on the Roblox home page.
 const CONTINUE_TOPIC_ID: u64 = 100000003;
 
-/// The account's "Continue" row from the Roblox home page recommendations.
+/// The games the account played last, in order, then the rest of its Continue
+/// row. Roblox sorts that row by its own ranking, not by when games were
+/// played.
 async fn fetch_recently_played(
+    client: &Client,
+    token: &str,
+    session: &str,
+) -> Result<RecentGames, ApiError> {
+    let (ranked, continue_row) = tokio::join!(
+        fetch_recently_visited(client, token, session),
+        fetch_continue_row(client, token, session),
+    );
+    let ranked = match ranked {
+        Ok(ranked) => ranked,
+        Err(error) => {
+            log::warn!("recently visited games: {}", error.detail());
+            Vec::new()
+        }
+    };
+    let rest = match continue_row {
+        Err(error) if !ranked.is_empty() => {
+            log::warn!("continue row: {}", error.detail());
+            Vec::new()
+        }
+        result => result?,
+    };
+    Ok(RecentGames { ranked, rest })
+}
+
+/// The "Recently Visited" list of Roblox's search page.
+async fn fetch_recently_visited(
+    client: &Client,
+    token: &str,
+    session: &str,
+) -> Result<Vec<GameSummary>, ApiError> {
+    let response: SearchLandingResponse = get_json_cookie(
+        client,
+        "https://apis.roblox.com/search-landing-page-api/v1",
+        token,
+        &[("sessionId", session.to_owned())],
+    )
+    .await?;
+    Ok(response
+        .sorts
+        .into_iter()
+        .filter(|sort| sort.sort_id == "RecentlyVisited")
+        .flat_map(|sort| sort.games)
+        .filter(GameSummary::is_game)
+        .collect())
+}
+
+/// The account's "Continue" row from the Roblox home page recommendations.
+async fn fetch_continue_row(
     client: &Client,
     token: &str,
     session: &str,
@@ -1714,6 +2055,8 @@ async fn fetch_friends(
     )
     .await?;
     let mut friends = response.data;
+    // Deleted accounts.
+    friends.retain(|friend| friend.id > 0);
     let ids: Vec<u64> = friends.iter().map(|friend| friend.id).collect();
     let mut profiles: HashMap<u64, AuthenticatedUser> = HashMap::new();
     for chunk in ids.chunks(100) {
@@ -2322,7 +2665,7 @@ fn favorite_to_summary(entry: FavoriteGameEntry) -> Option<GameSummary> {
         universe_id: entry.id,
         root_place_id,
         name: entry.name,
-        player_count: 0,
+        player_count: None,
         up_votes: 0,
         down_votes: 0,
         is_sponsored: false,
@@ -2637,10 +2980,13 @@ async fn get_json_inner<T: DeserializeOwned>(
             });
         }
 
-        return response
-            .json::<T>()
-            .await
-            .map_err(|error| ApiError::Decode(format!("{url}: {error}")));
+        return response.json::<T>().await.map_err(|error| {
+            // reqwest hides which field was wrong in the error's source.
+            let cause = std::error::Error::source(&error)
+                .map(|cause| format!(" ({cause})"))
+                .unwrap_or_default();
+            ApiError::Decode(format!("{url}: {error}{cause}"))
+        });
     }
 
     Err(last_error.unwrap_or_else(|| ApiError::Network("request failed".to_owned())))
@@ -2756,6 +3102,20 @@ async fn post_json_inner<T: DeserializeOwned>(
         .map_err(|error| ApiError::Decode(format!("{url}: {error}")))
 }
 
+/// Roblox answers 403 for the parts of a profile someone keeps private.
+fn shared_state<T>(result: Result<T, ApiError>) -> Load<Shared<T>> {
+    match result {
+        Err(ApiError::Http {
+            status: 403,
+            detail,
+        }) => {
+            log::debug!("hidden profile part: {detail}");
+            Load::Ready(None)
+        }
+        result => load_state_from_result(result.map(Some)),
+    }
+}
+
 pub fn load_state_from_result<T>(result: Result<T, ApiError>) -> Load<T> {
     match result {
         Ok(value) => Load::Ready(value),
@@ -2802,6 +3162,49 @@ mod tests {
             Some("First")
         );
         assert!(!games.contains_key(&222));
+    }
+
+    #[test]
+    fn about_text_is_read_and_optional() {
+        let value = serde_json::json!({
+            "components": { "About": { "description": " Hello\nthere " } }
+        });
+        assert_eq!(about_text(&value), "Hello\nthere");
+        assert_eq!(
+            about_text(&serde_json::json!({ "components": { "About": { "description": null } } })),
+            ""
+        );
+        assert_eq!(about_text(&serde_json::json!({ "components": {} })), "");
+    }
+
+    #[test]
+    fn created_games_are_sorted_by_visits() {
+        let response: GroupGamesResponse = serde_json::from_value(serde_json::json!({
+            "data": [
+                { "id": 1, "name": "Small", "rootPlace": { "id": 10 }, "placeVisits": 5 },
+                { "id": 2, "name": "Gone", "rootPlace": null, "placeVisits": 900 },
+                { "id": 3, "name": "Big", "rootPlace": { "id": 30 }, "placeVisits": 500 }
+            ]
+        }))
+        .unwrap();
+        let names: Vec<String> = created_games(response.data, "")
+            .into_iter()
+            .map(|(game, _)| game.name)
+            .collect();
+        assert_eq!(names, ["Big", "Small"]);
+    }
+
+    #[test]
+    fn a_403_reads_as_hidden_and_other_errors_stay_errors() {
+        let http = |status| {
+            Err::<u8, _>(ApiError::Http {
+                status,
+                detail: String::new(),
+            })
+        };
+        assert!(matches!(shared_state(http(403)), Load::Ready(None)));
+        assert!(matches!(shared_state(http(500)), Load::Failed(_)));
+        assert!(matches!(shared_state(Ok(1)), Load::Ready(Some(1))));
     }
 
     #[test]

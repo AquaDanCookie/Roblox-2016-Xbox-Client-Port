@@ -28,8 +28,10 @@ pub struct GameSummary {
     pub root_place_id: u64,
     #[serde(default)]
     pub name: String,
+    /// `None` when the source did not say. Several Roblox lists (favorites,
+    /// the Continue row) leave it out, which must not read as "0 playing".
     #[serde(rename = "playerCount", default)]
-    pub player_count: u64,
+    pub player_count: Option<u64>,
     #[serde(rename = "totalUpVotes", default)]
     pub up_votes: u64,
     #[serde(rename = "totalDownVotes", default)]
@@ -130,7 +132,8 @@ pub struct GameDetails {
     pub root_place_id: u64,
     #[serde(default)]
     pub name: String,
-    #[serde(default)]
+    /// Roblox sends `null` when the creator left it empty.
+    #[serde(default, deserialize_with = "string_or_empty")]
     pub description: String,
     #[serde(default)]
     pub creator: Creator,
@@ -146,9 +149,9 @@ pub struct GameDetails {
     pub updated: String,
     #[serde(rename = "favoritedCount", default)]
     pub favorited_count: u64,
-    #[serde(rename = "genre_l1", default)]
+    #[serde(rename = "genre_l1", default, deserialize_with = "string_or_empty")]
     pub genre_l1: String,
-    #[serde(rename = "genre_l2", default)]
+    #[serde(rename = "genre_l2", default, deserialize_with = "string_or_empty")]
     pub genre_l2: String,
     #[serde(rename = "isSponsored", default)]
     pub is_sponsored: bool,
@@ -456,8 +459,11 @@ pub struct GroupOwner {
     pub display_name: String,
 }
 
+/// Experiences made by a group or a person.
 #[derive(Deserialize)]
 pub struct GroupGamesResponse {
+    #[serde(rename = "nextPageCursor", default)]
+    pub next_page_cursor: Option<String>,
     #[serde(default, deserialize_with = "vec_or_default")]
     pub data: Vec<GroupGameEntry>,
 }
@@ -577,8 +583,19 @@ impl AuthenticatedUser {
     }
 }
 
+/// Roblox lists deleted accounts with the ID -1. Read those as 0 so one of
+/// them does not make the whole list unreadable.
+fn id_or_zero<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(u64::try_from(i64::deserialize(deserializer)?).unwrap_or(0))
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Friend {
+    /// 0 for a deleted account.
+    #[serde(deserialize_with = "id_or_zero")]
     pub id: u64,
     #[serde(default)]
     pub name: String,
@@ -739,6 +756,57 @@ mod tests {
     }
 
     #[test]
+    fn missing_player_count_is_unknown_not_zero() {
+        let game: GameSummary =
+            serde_json::from_str(r#"{ "universeId": 1, "rootPlaceId": 2 }"#).unwrap();
+        assert_eq!(game.player_count, None);
+        let game: GameSummary =
+            serde_json::from_str(r#"{ "universeId": 1, "rootPlaceId": 2, "playerCount": 0 }"#)
+                .unwrap();
+        assert_eq!(game.player_count, Some(0));
+    }
+
+    #[test]
+    fn a_game_without_a_description_does_not_break_the_batch() {
+        let response: GamesResponse = serde_json::from_str(
+            r#"{ "data": [
+                { "id": 1, "rootPlaceId": 10, "name": "A", "description": null, "playing": 3 },
+                { "id": 2, "rootPlaceId": 20, "name": "B", "description": "Hi", "playing": 15000 }
+            ] }"#,
+        )
+        .unwrap();
+        assert_eq!(response.data.len(), 2);
+        assert_eq!(response.data[0].description, "");
+        assert_eq!(response.data[1].playing, 15000);
+    }
+
+    #[test]
+    fn a_deleted_friend_does_not_break_the_list() {
+        let response: FriendsResponse = serde_json::from_str(
+            r#"{ "data": [{ "id": 5 }, { "id": -1 }, { "id": 6191391921 }] }"#,
+        )
+        .unwrap();
+        let ids: Vec<u64> = response.data.iter().map(|friend| friend.id).collect();
+        assert_eq!(ids, [5, 0, 6_191_391_921]);
+    }
+
+    #[test]
+    fn community_roles_are_read() {
+        let response: GroupRolesResponse = serde_json::from_str(
+            r#"{ "data": [{
+                "group": { "id": 7, "name": "Builders", "description": null, "owner": null,
+                           "memberCount": 42, "hasVerifiedBadge": true },
+                "role": { "id": 1, "name": "Owner", "rank": 255 }
+            }] }"#,
+        )
+        .unwrap();
+        let entry = &response.data[0];
+        assert_eq!(entry.group.name, "Builders");
+        assert_eq!(entry.group.member_count, 42);
+        assert_eq!(entry.role.name, "Owner");
+    }
+
+    #[test]
     fn online_location_is_kept() {
         let presence = Presence {
             presence_type: 2,
@@ -757,10 +825,135 @@ pub struct PublicProfile {
     pub name: String,
     #[serde(rename = "displayName", default)]
     pub display_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_or_empty")]
     pub description: String,
     #[serde(default)]
     pub created: String,
+    #[serde(rename = "hasVerifiedBadge", default)]
+    pub verified: bool,
+}
+
+/// The account's recently played games.
+#[derive(Clone, Debug, Default)]
+pub struct RecentGames {
+    /// In the order they were last played.
+    pub ranked: Vec<GameSummary>,
+    /// Older games, in the order of Roblox's Continue row.
+    pub rest: Vec<GameSummary>,
+}
+
+#[derive(Deserialize)]
+pub struct SearchLandingResponse {
+    #[serde(default, deserialize_with = "vec_or_default")]
+    pub sorts: Vec<SearchLandingSort>,
+}
+
+#[derive(Deserialize)]
+pub struct SearchLandingSort {
+    #[serde(rename = "sortId", default, deserialize_with = "string_or_empty")]
+    pub sort_id: String,
+    #[serde(default, deserialize_with = "vec_or_default")]
+    pub games: Vec<GameSummary>,
+}
+
+/// Part of a profile, or `None` when the person hides it.
+pub type Shared<T> = Option<T>;
+
+/// The parts of a profile below the header. They come from separate Roblox
+/// services, so each one loads and fails on its own.
+#[derive(Clone, Debug, Default)]
+pub struct ProfileSections {
+    pub about: Load<Shared<String>>,
+    pub friends: Load<Shared<Vec<ProfileFriend>>>,
+    pub communities: Load<Shared<Vec<Community>>>,
+    pub experiences: Load<Shared<CreatedGames>>,
+    pub favorites: Load<Shared<Vec<GameSummary>>>,
+    pub badges: Load<Shared<Vec<PlayerBadge>>>,
+}
+
+/// One loaded part of a profile.
+#[derive(Clone, Debug)]
+pub enum ProfilePart {
+    Headshot(String),
+    Presence(Presence),
+    About(Load<Shared<String>>),
+    Friends(Load<Shared<Vec<ProfileFriend>>>),
+    Communities(Load<Shared<Vec<Community>>>),
+    Experiences(Load<Shared<CreatedGames>>),
+    Favorites(Load<Shared<Vec<GameSummary>>>),
+    Badges(Load<Shared<Vec<PlayerBadge>>>),
+}
+
+#[derive(Clone, Debug)]
+pub struct ProfileFriend {
+    pub friend: Friend,
+    pub headshot_url: Option<String>,
+}
+
+/// A community (group) someone belongs to, with their role in it.
+#[derive(Clone, Debug)]
+pub struct Community {
+    pub id: u64,
+    pub name: String,
+    pub role: String,
+    pub member_count: u64,
+    pub verified: bool,
+    pub icon_url: Option<String>,
+}
+
+/// Someone's public experiences with their visit counts, most visited first.
+#[derive(Clone, Debug, Default)]
+pub struct CreatedGames {
+    pub games: Vec<(GameSummary, u64)>,
+    /// False when there were more pages than the shell loads, so the visit
+    /// total would be too low.
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlayerBadge {
+    pub name: String,
+    pub description: String,
+    pub icon_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct GroupRolesResponse {
+    #[serde(default, deserialize_with = "vec_or_default")]
+    pub data: Vec<GroupRoleEntry>,
+}
+
+#[derive(Deserialize)]
+pub struct GroupRoleEntry {
+    pub group: GroupResponse,
+    pub role: GroupRole,
+}
+
+#[derive(Deserialize)]
+pub struct GroupRole {
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+pub struct BadgesResponse {
+    #[serde(default, deserialize_with = "vec_or_default")]
+    pub data: Vec<BadgeEntry>,
+}
+
+#[derive(Deserialize)]
+pub struct BadgeEntry {
+    pub id: u64,
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub name: String,
+    #[serde(rename = "displayName", default, deserialize_with = "string_or_empty")]
+    pub display_name: String,
+    #[serde(
+        rename = "displayDescription",
+        default,
+        deserialize_with = "string_or_empty"
+    )]
+    pub description: String,
 }
 
 #[derive(Deserialize)]

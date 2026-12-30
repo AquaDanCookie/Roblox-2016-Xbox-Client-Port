@@ -64,7 +64,7 @@ impl App {
             .map(|(game, played)| GridCard {
                 game,
                 texture: self.thumbnail(game.universe_id).cloned(),
-                detail: played.map(|played| format!("Played {}", util::format_ago(played))),
+                detail: Some(played.caption().unwrap_or_default()),
             })
             .collect();
         let activated = screens::game_grid(

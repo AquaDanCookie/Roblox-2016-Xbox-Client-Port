@@ -8,6 +8,64 @@ mod roblox;
 #[cfg(windows)]
 pub use roblox::*;
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// Where the runtime writes its logs.
+#[cfg(unix)]
+pub fn join_log_dirs(paths: &crate::config::Paths) -> Vec<PathBuf> {
+    vec![paths.sober_log_dir()]
+}
+
+#[cfg(windows)]
+pub fn join_log_dirs(_paths: &crate::config::Paths) -> Vec<PathBuf> {
+    log_dirs()
+}
+
+/// When `user_id` last joined each experience, by universe ID, from the logs
+/// the runtime still has. Covers games that were not started from the shell.
+pub fn read_joins(dirs: &[PathBuf], user_id: u64) -> HashMap<u64, u64> {
+    let mut joins = HashMap::new();
+    let files = dirs
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "log"));
+    for path in files {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            if let Some((user, universe, time)) = parse_join(line)
+                && user == user_id
+            {
+                let last = joins.entry(universe).or_insert(time);
+                *last = time.max(*last);
+            }
+        }
+    }
+    joins
+}
+
+/// The account, universe ID and Unix time of a join report line.
+fn parse_join(line: &str) -> Option<(u64, u64, u64)> {
+    let (_, report) = line.split_once("Report game_join_loadtime:")?;
+    let field = |name: &str| {
+        report
+            .split(',')
+            .filter_map(|part| part.trim().split_once(':'))
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.trim())
+    };
+    let user = field("userid")?.parse().ok()?;
+    let universe = field("universeid")?.parse().ok().filter(|id| *id > 0)?;
+    let time = field("clienttime")?.parse::<f64>().ok()? as u64;
+    (time > 0).then_some((user, universe, time))
+}
+
 /// The program that runs the games, as shown to the player.
 pub const RUNTIME: &str = if cfg!(windows) { "Roblox" } else { "Sober" };
 
@@ -79,6 +137,20 @@ mod tests {
         assert_eq!(
             uri_for_place(189707, instance("x&evil=1")),
             "roblox://experiences/start?placeId=189707"
+        );
+    }
+
+    #[test]
+    fn join_reports_give_the_account_game_and_time() {
+        let line = "info: Roblox: 2026-12-18T20:53:45.151Z,130.151031,8dd56c0,6 \
+            [FLog::GameJoinLoadTime] Report game_join_loadtime: sid:4969a761, \
+            clienttime:1797627224.8150000572, join_time:0.44, referral_page:SearchPage, \
+            placeid:16825633506, userid:42, universeid:5782268341, ";
+        assert_eq!(parse_join(line), Some((42, 5782268341, 1797627224)));
+        assert_eq!(parse_join("onGameLoaded() placeId:16825633506"), None);
+        assert_eq!(
+            parse_join("Report game_join_loadtime: userid:42, universeid:7"),
+            None
         );
     }
 

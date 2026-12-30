@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.5.0] (2026-12-30)
+
+### Added
+
+- Profiles show the person's bio, join date and total visits. Scroll down for
+  their friends, their communities and role in each, the experiences they made,
+  their favorites and their latest badges. Friends, communities and experiences
+  open inside the shell. The bio, friends and badges need a signed-in account.
+  Anything the person keeps private is marked Hidden.
+- Back returns through the profiles and experiences you came from, at the same
+  scroll position.
+
+### Changed
+
+- Recently Played is sorted by when you last played each game and shows how long
+  ago that was. Games you opened in Sober or the Roblox app count too. Roblox
+  does not share play times, so a game played on another device shows a limit,
+  such as "Played over 12 days ago", or no time if nothing is known.
+- Profiles of people who are already your friends no longer show Add Friend.
+
+### Fixed
+
+- Favorites showed "0 playing" on games that had players. It now shows the live
+  count, refreshed every minute.
+- Experiences without a description did not open.
+- A deleted account among someone's friends made the whole friend list fail to
+  load.
+
 ## [0.4.0] (2026-12-28)
 
 ### Added

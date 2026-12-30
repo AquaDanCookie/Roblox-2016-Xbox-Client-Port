@@ -17,7 +17,7 @@ use crate::canvas::Canvas;
 use crate::config::{Config, Paths};
 use crate::focus::{Dir, FocusItem, FocusState};
 use crate::glide::Glide;
-use crate::history::PlayHistory;
+use crate::history::{PlayHistory, Played, order_by_last_played};
 use crate::images::ImageCache;
 #[cfg(unix)]
 use crate::ingame::{ClassicOptions, CursorStyle, InGame, SoberSettings};
@@ -29,7 +29,7 @@ use crate::login_window::{LoginEvent, LoginWindow};
 use crate::models::{
     AuthenticatedUser, AvatarAsset, AvatarAssetType, AvatarBundlesBundle, AvatarScales, BodyColors,
     ChatConversation, ChatMessage, DetailsBundle, EquippedEmote, GameSummary, InventoryItem, Load,
-    PlatformOutfitsBundle, ProfileBundle, SortInfo,
+    PlatformOutfitsBundle, ProfileBundle, ProfilePart, ProfileSections, RecentGames, SortInfo,
 };
 use crate::requirements::{self, Missing};
 use crate::screens::{NavTab, Screen, ScrollDrag};
@@ -110,6 +110,8 @@ pub struct App {
     pub details: DetailsState,
     pub settings: SettingsState,
     pub profile: ProfileState,
+    /// Profiles and experience pages under the open one, for Back.
+    page_stack: Vec<Page>,
     pub add_friend: AddFriendState,
     pub sidebar: Option<crate::screens::sidebar::SideBar>,
     pub chat: ChatState,
@@ -271,6 +273,10 @@ pub struct CatalogState {
     pub thumbnail_urls: HashMap<u64, String>,
     pub requested_thumbnails: HashSet<u64>,
     pub thumbnail_attempts: HashMap<u64, u8>,
+    /// Live player counts, for lists that come without them.
+    pub player_counts: HashMap<u64, u64>,
+    /// When each count was last asked for.
+    pub player_counts_requested: HashMap<u64, Instant>,
 }
 
 #[derive(Default)]
@@ -287,10 +293,10 @@ pub struct FavoritesState {
     pub scroll: f32,
 }
 
-/// Recently played: the account's Roblox "Continue" row merged with the
-/// games joined through this shell.
+/// Recently played: the account's games from Roblox merged with the joins
+/// known on this computer.
 pub struct RecentState {
-    pub server: Load<Vec<GameSummary>>,
+    pub server: Load<RecentGames>,
     pub requested: bool,
     pub from: Screen,
     pub scroll: f32,
@@ -384,6 +390,57 @@ pub struct DetailsState {
     pub lightbox: Option<LightboxState>,
     /// Servers, store, maturity, developer or social link popup.
     pub popup: Option<crate::screens::details_popups::DetailsPopup>,
+}
+
+impl DetailsState {
+    fn new(universe_id: u64, root_place_id: u64, from: Screen) -> Self {
+        Self {
+            universe_id,
+            root_place_id,
+            details: Load::Idle,
+            requested: false,
+            fetched_signed_in: false,
+            from,
+            focus_play: true,
+            scroll: 0.0,
+            page_scroll: 0.0,
+            page_scroll_target: 0.0,
+            page_height: 0.0,
+            lightbox: None,
+            popup: None,
+        }
+    }
+}
+
+/// A page left open underneath a profile or experience that was opened from
+/// it, so Back returns to it as it was.
+enum Page {
+    Details(Box<DetailsState>),
+    Profile(Box<ProfileState>),
+}
+
+impl Page {
+    fn way_back(&mut self) -> &mut Screen {
+        match self {
+            Self::Details(details) => &mut details.from,
+            Self::Profile(profile) => &mut profile.from,
+        }
+    }
+}
+
+/// How many pages Back can step through before the oldest is dropped.
+const PAGE_STACK_LIMIT: usize = 20;
+
+/// Adds `page`, dropping the oldest page when full. The page that becomes
+/// the oldest takes over the dropped one's way back.
+fn push_page(stack: &mut Vec<Page>, page: Page) {
+    stack.push(page);
+    if stack.len() > PAGE_STACK_LIMIT {
+        let from = *stack.remove(0).way_back();
+        if let Some(oldest) = stack.first_mut() {
+            *oldest.way_back() = from;
+        }
+    }
 }
 
 pub struct SettingsState {
@@ -589,6 +646,63 @@ pub struct ProfileState {
     pub from: Screen,
     pub bundle: Load<ProfileBundle>,
     pub requested: bool,
+    pub sections: ProfileSections,
+    /// Whether the parts that need a session have been asked for.
+    pub signed_in_requested: bool,
+    /// Sections showing every tile instead of the first row.
+    pub expanded: HashSet<&'static str>,
+    pub page_scroll: f32,
+    pub page_scroll_target: f32,
+    /// Height of the page as last drawn, for clamping the scroll.
+    pub page_height: f32,
+}
+
+impl ProfileState {
+    fn new(user_id: u64, from: Screen) -> Self {
+        Self {
+            user_id,
+            display_name: String::new(),
+            username: String::new(),
+            headshot_url: None,
+            presence: String::new(),
+            place_id: 0,
+            from,
+            bundle: Load::Idle,
+            requested: false,
+            sections: ProfileSections::default(),
+            signed_in_requested: false,
+            expanded: HashSet::new(),
+            page_scroll: 0.0,
+            page_scroll_target: 0.0,
+            page_height: 0.0,
+        }
+    }
+
+    /// Loads everything again on the next frame.
+    pub fn reload(&mut self) {
+        self.requested = false;
+        self.signed_in_requested = false;
+        self.bundle = Load::Idle;
+        self.sections = ProfileSections::default();
+    }
+
+    fn receive(&mut self, part: ProfilePart) {
+        match part {
+            ProfilePart::Headshot(url) => {
+                self.headshot_url.get_or_insert(url);
+            }
+            ProfilePart::Presence(presence) => {
+                self.presence = presence.label().to_owned();
+                self.place_id = presence.place_id;
+            }
+            ProfilePart::About(about) => self.sections.about = about,
+            ProfilePart::Friends(friends) => self.sections.friends = friends,
+            ProfilePart::Communities(communities) => self.sections.communities = communities,
+            ProfilePart::Experiences(experiences) => self.sections.experiences = experiences,
+            ProfilePart::Favorites(favorites) => self.sections.favorites = favorites,
+            ProfilePart::Badges(badges) => self.sections.badges = badges,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -829,6 +943,8 @@ impl App {
                 thumbnail_urls: HashMap::new(),
                 requested_thumbnails: HashSet::new(),
                 thumbnail_attempts: HashMap::new(),
+                player_counts: HashMap::new(),
+                player_counts_requested: HashMap::new(),
             },
             games: GamesState::default(),
             browse: BrowseState::new(String::new(), String::new(), Screen::Games),
@@ -874,37 +990,14 @@ impl App {
                 return_screen: Screen::Games,
                 scroll: 0.0,
             },
-            details: DetailsState {
-                universe_id: 0,
-                root_place_id: 0,
-                details: Load::Idle,
-                requested: false,
-                fetched_signed_in: false,
-                from: Screen::Home,
-                focus_play: true,
-                scroll: 0.0,
-                page_scroll: 0.0,
-                page_scroll_target: 0.0,
-                page_height: 0.0,
-                lightbox: None,
-                popup: None,
-            },
+            details: DetailsState::new(0, 0, Screen::Home),
+            page_stack: Vec::new(),
             settings: SettingsState {
                 tab: initial_settings_tab,
                 from: Screen::Home,
                 drag_slider: None,
             },
-            profile: ProfileState {
-                user_id: 0,
-                display_name: String::new(),
-                username: String::new(),
-                headshot_url: None,
-                presence: "Offline".to_owned(),
-                place_id: 0,
-                from: Screen::Placeholder,
-                bundle: Load::Idle,
-                requested: false,
-            },
+            profile: ProfileState::new(0, Screen::Home),
             sidebar: None,
             add_friend: AddFriendState {
                 username: String::new(),
@@ -1205,9 +1298,14 @@ impl App {
     }
 
     pub fn goto(&mut self, screen: Screen) {
-        if self.screen == screen {
-            return;
+        if self.screen != screen {
+            self.enter(screen);
         }
+    }
+
+    /// Shows `screen` even when it is the current one, for going from one
+    /// profile or experience page to another.
+    fn enter(&mut self, screen: Screen) {
         log::debug!("screen -> {screen:?}");
         // Text fields must not keep keyboard capture on a screen they left.
         match self.screen {
@@ -1257,7 +1355,7 @@ impl App {
             Screen::Settings => self.focus.set(self.settings.tab.id()),
             Screen::Launch => self.focus.set("launch:cancel"),
             Screen::Browse => self.focus.set("browse:back"),
-            Screen::Profile => self.focus.set("profile:back"),
+            Screen::Profile => self.focus.set("profile:chat"),
             Screen::AddFriend => self.focus.set("addfriend:field"),
             Screen::Chat => {
                 self.focus.set("chat:filter");
@@ -1359,18 +1457,79 @@ impl App {
         place_id: u64,
         from: Screen,
     ) {
+        self.keep_open_page();
         self.profile = ProfileState {
-            user_id,
             display_name,
             username,
             headshot_url,
             presence,
             place_id,
-            from,
-            bundle: Load::Idle,
-            requested: false,
+            ..ProfileState::new(user_id, from)
         };
-        self.goto(Screen::Profile);
+        self.enter(Screen::Profile);
+    }
+
+    /// Puts the open profile or experience on the back stack before another
+    /// one replaces it. Coming from any other screen starts a new trail.
+    fn keep_open_page(&mut self) {
+        let page = match self.screen {
+            Screen::Details => {
+                let mut details =
+                    std::mem::replace(&mut self.details, DetailsState::new(0, 0, Screen::Home));
+                details.popup = None;
+                details.lightbox = None;
+                Page::Details(Box::new(details))
+            }
+            Screen::Profile => Page::Profile(Box::new(std::mem::replace(
+                &mut self.profile,
+                ProfileState::new(0, Screen::Home),
+            ))),
+            _ => {
+                self.page_stack.clear();
+                return;
+            }
+        };
+        push_page(&mut self.page_stack, page);
+    }
+
+    /// Goes back from a profile or experience to where it was opened.
+    pub fn leave_page(&mut self) {
+        let from = if self.screen == Screen::Profile {
+            self.profile.from
+        } else {
+            self.details.from
+        };
+        let page = if matches!(from, Screen::Details | Screen::Profile) {
+            self.page_stack.pop()
+        } else {
+            None
+        };
+        match page {
+            Some(Page::Details(details)) => {
+                self.details = *details;
+                self.enter(Screen::Details);
+            }
+            Some(Page::Profile(profile)) => {
+                self.profile = *profile;
+                self.enter(Screen::Profile);
+            }
+            None => self.goto(from),
+        }
+    }
+
+    /// The menu screen the open profile was reached from, past any other
+    /// profiles and experiences on the way.
+    pub fn profile_root(&mut self) -> Screen {
+        let from = match self.page_stack.first_mut() {
+            Some(page) => *page.way_back(),
+            None => self.profile.from,
+        };
+        // Opened from a chat: keep that chat's own way back.
+        if from == Screen::Chat {
+            self.chat.from
+        } else {
+            from
+        }
     }
 
     pub fn open_chat_with(
@@ -1412,21 +1571,11 @@ impl App {
     }
 
     pub fn open_details(&mut self, universe_id: u64, root_place_id: u64, from: Screen) {
-        self.details = DetailsState {
-            universe_id,
-            root_place_id,
-            details: Load::Idle,
-            requested: false,
-            fetched_signed_in: false,
-            from,
-            focus_play: true,
-            scroll: 0.0,
-            page_scroll: 0.0,
-            page_scroll_target: 0.0,
-            page_height: 0.0,
-            lightbox: None,
-            popup: None,
-        };
+        // One experience opened from another replaces it.
+        if self.screen != Screen::Details {
+            self.keep_open_page();
+        }
+        self.details = DetailsState::new(universe_id, root_place_id, from);
         self.goto(Screen::Details);
     }
 
@@ -1457,38 +1606,47 @@ impl App {
             .as_ref()
             .map(|session| (session.token.expose_secret().to_owned(), session.user.id))
         else {
-            self.recent.server = Load::Ready(Vec::new());
+            self.recent.server = Load::Ready(RecentGames::default());
             return;
         };
         self.recent.server = Load::Loading;
-        self.api
-            .load_recently_played(token, user_id, self.api_tx.clone());
+        self.api.load_recently_played(
+            token,
+            user_id,
+            launch::join_log_dirs(&self.paths),
+            self.api_tx.clone(),
+        );
     }
 
-    /// Roblox's Continue row first, then games joined through this shell
-    /// that the row does not include yet.
-    pub fn recent_games(&self) -> Vec<(GameSummary, Option<u64>)> {
-        let mut seen = HashSet::new();
-        let mut games = Vec::new();
-        let local: HashMap<u64, u64> = self
+    /// Every recently played game, newest first, with when it was played.
+    pub fn recent_games(&self) -> Vec<(GameSummary, Played)> {
+        let empty = RecentGames::default();
+        let server = self.recent.server.ready().unwrap_or(&empty);
+        let mut games: HashMap<u64, GameSummary> = self
+            .history
+            .games()
+            .iter()
+            .map(|entry| (entry.universe_id, entry.summary()))
+            .collect();
+        let ids = |list: &[GameSummary]| list.iter().map(|game| game.universe_id).collect();
+        let (ranked, rest): (Vec<u64>, Vec<u64>) = (ids(&server.ranked), ids(&server.rest));
+        for game in server.rest.iter().chain(&server.ranked) {
+            games.insert(game.universe_id, game.clone());
+        }
+        let times = self
             .history
             .games()
             .iter()
             .map(|entry| (entry.universe_id, entry.last_played))
             .collect();
-        if let Load::Ready(server) = &self.recent.server {
-            for game in server {
-                if seen.insert(game.universe_id) {
-                    games.push((game.clone(), local.get(&game.universe_id).copied()));
-                }
-            }
-        }
-        for entry in self.history.games() {
-            if seen.insert(entry.universe_id) {
-                games.push((entry.summary(), Some(entry.last_played)));
-            }
-        }
-        games
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        order_by_last_played(&ranked, &rest, &times, now)
+            .into_iter()
+            .filter_map(|(id, played)| Some((games.remove(&id)?, played)))
+            .collect()
     }
 
     /// Joins the server a friend is in when Roblox shares it, otherwise
@@ -1942,7 +2100,7 @@ impl App {
             universe_id: self.launch.universe_id,
             root_place_id: self.launch.root_place_id,
             name: self.launch.name.clone(),
-            player_count: 0,
+            player_count: None,
             up_votes: 0,
             down_votes: 0,
             is_sponsored: false,
@@ -2251,6 +2409,34 @@ impl App {
         self.api.load_thumbnails(ids, self.api_tx.clone());
     }
 
+    /// Fills in live player counts and keeps them fresh while the games are
+    /// on screen. Favorites and profiles list games without a count.
+    pub fn fill_player_counts<'a>(&mut self, games: impl IntoIterator<Item = &'a mut GameSummary>) {
+        const REFRESH: Duration = Duration::from_secs(60);
+        let now = Instant::now();
+        let mut stale = Vec::new();
+        for game in games {
+            if let Some(count) = self.catalog.player_counts.get(&game.universe_id) {
+                game.player_count = Some(*count);
+            }
+            let due = self
+                .catalog
+                .player_counts_requested
+                .get(&game.universe_id)
+                .is_none_or(|asked| now.duration_since(*asked) >= REFRESH);
+            // One request takes 50 games; the rest follow next frame.
+            if due && stale.len() < 50 {
+                self.catalog
+                    .player_counts_requested
+                    .insert(game.universe_id, now);
+                stale.push(game.universe_id);
+            }
+        }
+        if !stale.is_empty() {
+            self.api.load_player_counts(stale, self.api_tx.clone());
+        }
+    }
+
     pub fn thumbnail(&mut self, universe_id: u64) -> Option<&TextureHandle> {
         let url = self.catalog.thumbnail_urls.get(&universe_id)?.clone();
         self.images.ensure(&url);
@@ -2375,20 +2561,55 @@ impl App {
                     self.ensure_sort_content(&sort_id);
                 }
             }
-            Screen::Profile => {
-                if !self.profile.requested && self.profile.user_id > 0 {
-                    self.profile.requested = true;
-                    self.profile.bundle = Load::Loading;
-                    self.api
-                        .load_profile(self.profile.user_id, self.api_tx.clone());
-                }
-            }
+            Screen::Profile => self.ensure_profile(),
             Screen::Chat => self.ensure_chat(),
             Screen::Placeholder if self.placeholder_tab == NavTab::Avatar => {
                 self.ensure_avatar_edit();
             }
             _ => {}
         }
+    }
+
+    fn ensure_profile(&mut self) {
+        let user_id = self.profile.user_id;
+        if user_id == 0 {
+            return;
+        }
+        if !self.profile.requested {
+            self.profile.requested = true;
+            self.profile.bundle = Load::Loading;
+            self.profile.sections.communities = Load::Loading;
+            self.profile.sections.experiences = Load::Loading;
+            self.profile.sections.favorites = Load::Loading;
+            self.api.load_profile(user_id, self.api_tx.clone());
+            self.api
+                .load_public_profile_parts(user_id, self.api_tx.clone());
+        }
+        // Separate, because the session can be restored after the page opens.
+        if !self.profile.signed_in_requested
+            && let Some(session) = &self.session
+        {
+            self.profile.signed_in_requested = true;
+            self.profile.sections.about = Load::Loading;
+            self.profile.sections.friends = Load::Loading;
+            self.profile.sections.badges = Load::Loading;
+            self.api.load_signed_in_profile_parts(
+                session.token.expose_secret().to_owned(),
+                user_id,
+                self.api_tx.clone(),
+            );
+        }
+    }
+
+    /// Every open copy of a profile: the one on screen and any on the back
+    /// stack, which can still be waiting for data.
+    fn open_profiles(&mut self, user_id: u64) -> impl Iterator<Item = &mut ProfileState> {
+        std::iter::once(&mut self.profile)
+            .chain(self.page_stack.iter_mut().filter_map(|page| match page {
+                Page::Profile(profile) => Some(&mut **profile),
+                Page::Details(_) => None,
+            }))
+            .filter(move |profile| profile.user_id == user_id)
     }
 
     fn ensure_avatar_edit(&mut self) {
@@ -2726,6 +2947,11 @@ impl App {
                         }
                     }
                 },
+                ApiEvent::PlayerCounts(result) => match result {
+                    Ok(counts) => self.catalog.player_counts.extend(counts),
+                    // Asked for again when the counts are next due.
+                    Err(error) => log::warn!("player counts: {}", error.detail()),
+                },
                 ApiEvent::Search { query, result } => {
                     if query == self.search.query.trim() {
                         self.update_status(&result);
@@ -2738,7 +2964,18 @@ impl App {
                 } => {
                     if universe_id == self.details.universe_id {
                         self.update_status(&result);
-                        self.details.details = crate::api::load_state_from_result(result);
+                    }
+                    let state = crate::api::load_state_from_result(result);
+                    // Pages on the back stack can still be waiting for this.
+                    for page in &mut self.page_stack {
+                        if let Page::Details(details) = page
+                            && details.universe_id == universe_id
+                        {
+                            details.details = state.clone();
+                        }
+                    }
+                    if universe_id == self.details.universe_id {
+                        self.details.details = state;
                     }
                 }
                 ApiEvent::Servers {
@@ -2762,12 +2999,20 @@ impl App {
                         log::warn!("could not resolve place {place_id}: {}", error.detail());
                     }
                 },
-                ApiEvent::RecentlyPlayed { user_id, result } => {
+                ApiEvent::RecentlyPlayed {
+                    user_id,
+                    result,
+                    joins,
+                } => {
                     if self.session.as_ref().map(|session| session.user.id) != Some(user_id) {
                         continue;
                     }
                     if let Err(error) = &result {
                         log::warn!("recently played unavailable: {}", error.detail());
+                    }
+                    if let Ok(recent) = &result {
+                        self.history.note_joins(&recent.ranked, &joins);
+                        self.history.note_joins(&recent.rest, &joins);
                     }
                     self.recent.server = crate::api::load_state_from_result(result);
                 }
@@ -2912,8 +3157,8 @@ impl App {
                 },
                 ApiEvent::Profile { user_id, result } => {
                     let state = crate::api::load_state_from_result(result);
-                    if user_id == self.profile.user_id {
-                        self.profile.bundle = state.clone();
+                    for profile in self.open_profiles(user_id) {
+                        profile.bundle = state.clone();
                     }
                     if self.session.as_ref().map(|session| session.user.id) == Some(user_id) {
                         self.avatar_edit.profile = state.clone();
@@ -2927,6 +3172,11 @@ impl App {
                             self.avatar_edit.scales = bundle.scales.clone();
                             self.avatar_edit.player_avatar_type = bundle.player_avatar_type.clone();
                         }
+                    }
+                }
+                ApiEvent::ProfilePart { user_id, part } => {
+                    for profile in self.open_profiles(user_id) {
+                        profile.receive(part.clone());
                     }
                 }
                 ApiEvent::UsernameResolved { query, result } => {
@@ -3552,7 +3802,7 @@ impl App {
                 } else if self.screen == Screen::Browse {
                     self.start_browse_close();
                 } else {
-                    let effect = if self.screen == Screen::Details && self.details.popup.is_none() {
+                    let effect = if self.screen == Screen::Details && !self.popup_open() {
                         Sfx::SlideOut
                     } else {
                         Sfx::Back
@@ -3572,7 +3822,7 @@ impl App {
                 }
             }
             Action::TabPrev | Action::TabNext | Action::PagePrev | Action::PageNext
-                if self.screen == Screen::Details && self.details.popup.is_some() =>
+                if self.popup_open() =>
             {
                 self.details_popup_shoulder(action);
             }
@@ -3637,6 +3887,11 @@ impl App {
         lightbox.slide_forward = forward;
     }
 
+    /// Profiles share the experience page's popups for communities.
+    pub fn popup_open(&self) -> bool {
+        matches!(self.screen, Screen::Details | Screen::Profile) && self.details.popup.is_some()
+    }
+
     fn back(&mut self, _ctx: &egui::Context) {
         if self.search.editing {
             self.search.editing = false;
@@ -3646,7 +3901,7 @@ impl App {
             self.avatar_edit.body_part_menu = false;
             return;
         }
-        if self.screen == Screen::Details && self.details.popup.is_some() {
+        if self.popup_open() {
             self.close_details_popup();
             return;
         }
@@ -3656,7 +3911,7 @@ impl App {
             Screen::Search => self.goto(self.search.return_screen),
             Screen::Favorites => self.goto(self.favorites.from),
             Screen::Recent => self.goto(self.recent.from),
-            Screen::Details => self.goto(self.details.from),
+            Screen::Details | Screen::Profile => self.leave_page(),
             Screen::Settings => self.goto(self.settings.from),
             Screen::Launch => {
                 if matches!(
@@ -3669,7 +3924,6 @@ impl App {
                 }
             }
             Screen::Browse => self.start_browse_close(),
-            Screen::Profile => self.goto(self.profile.from),
             Screen::AddFriend => self.goto(self.add_friend.from),
             Screen::Chat => self.goto(self.chat.from),
         }
@@ -3729,6 +3983,10 @@ impl App {
             Screen::Details => {
                 let step = if forward { 300.0 } else { -300.0 };
                 self.details.scroll = (self.details.scroll + step).max(0.0);
+            }
+            Screen::Profile => {
+                let step = if forward { 600.0 } else { -600.0 };
+                self.profile.page_scroll_target += step;
             }
             Screen::Placeholder if self.placeholder_tab == NavTab::Friends => {
                 let step = if forward { 260.0 } else { -260.0 };
@@ -4260,4 +4518,27 @@ pub fn open_url(url: &str) -> Result<(), String> {
     let mut command = std::process::Command::new("xdg-open");
     command.arg(url);
     crate::util::spawn_detached(command).map_err(|error| format!("could not open {url}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_back_stack_still_leads_to_the_first_screen() {
+        let mut stack = Vec::new();
+        push_page(
+            &mut stack,
+            Page::Profile(Box::new(ProfileState::new(1, Screen::Placeholder))),
+        );
+        for id in 2..=PAGE_STACK_LIMIT as u64 + 5 {
+            push_page(
+                &mut stack,
+                Page::Profile(Box::new(ProfileState::new(id, Screen::Profile))),
+            );
+        }
+        assert_eq!(stack.len(), PAGE_STACK_LIMIT);
+        assert_eq!(*stack[0].way_back(), Screen::Placeholder);
+        assert_eq!(*stack[1].way_back(), Screen::Profile);
+    }
 }

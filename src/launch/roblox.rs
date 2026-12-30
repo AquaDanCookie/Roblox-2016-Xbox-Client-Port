@@ -164,7 +164,7 @@ impl GameProcess {
     pub fn release(self) {}
 }
 
-fn log_dirs() -> Vec<PathBuf> {
+pub fn log_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(local) = windows::env_dir("LOCALAPPDATA") {
         dirs.push(local.join(r"Roblox\logs"));

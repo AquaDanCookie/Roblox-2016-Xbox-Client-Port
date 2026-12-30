@@ -457,7 +457,7 @@ impl App {
 
         canvas.input_enabled = input_was;
         if popup_open {
-            self.draw_details_popup(canvas, &bundle);
+            self.draw_details_popup(canvas, Some(&bundle));
             return;
         }
 
@@ -490,6 +490,7 @@ impl App {
             Screen::Recent => "Recent",
             Screen::Search => "Search",
             Screen::Browse => "Browse",
+            Screen::Profile => "Profile",
             _ => "Back",
         };
         if !screens::back_button(canvas, "details:back", back_label) {
@@ -500,7 +501,7 @@ impl App {
         }
         self.music
             .play_sfx(Sfx::SlideOut, &self.paths, &self.config);
-        self.goto(self.details.from);
+        self.leave_page();
         true
     }
 

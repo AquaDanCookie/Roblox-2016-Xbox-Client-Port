@@ -36,11 +36,11 @@ This is an unofficial fan project. It is not affiliated with, endorsed by, or su
 | Catalog | Live sorts, search, place details, media, votes, favorites, and square game tiles in the 2016 layout |
 | Game page | Scrolls below Play to the experience's Store, an Information table (visits, content maturity, developer, server size, genre, dates, voice chat and camera support) and its social links. Everything opens in the shell: the full store with pass descriptions and owned passes, the content maturity label, the developer's community and its other experiences, and social links you can copy |
 | Servers | Public servers with player faces, ping and a join button, the servers your friends are in, and the private servers your account can join, each with its owner's picture |
-| Recently Played | Your account's Continue row from Roblox, plus every game joined through the shell, with "Played 2 hours ago" captions |
+| Recently Played | Your account's recent games in the order you last played them, with "Played 2 hours ago" captions. Times come from the shell's own history and the logs Sober or Roblox writes; games played on another device show a limit, such as "Played over 12 days ago" |
 | Account | Roblox login page in a temporary window of your installed browser, read-only Sober session import (Linux), storage in the Secret Service or Windows Credential Manager, guest browsing, and sign-out |
 | Launch | `roblox://` handoff to Sober or the Windows Roblox app, including a chosen public or private server, join confirmation from the log Sober or Roblox writes, separate messages for a failed or timed-out join, and a return to the shell when you leave the game |
 | In-game look (Linux) | Classic arrow cursor and the 2016 Source Sans font in Roblox's own menus, chat and leaderboard, through Sober's asset overlay. Optional console menus |
-| Social | Friends and presence (refreshed every minute), friend profiles, joining a friend's exact server when Roblox shares it, Add Friends, and Roblox platform chat |
+| Social | Friends and presence (refreshed every minute), profiles (bio, friends, communities, experiences they made, favorites and latest badges), joining a friend's exact server when Roblox shares it, Add Friends, and Roblox platform chat |
 | Avatar | Scrolling inventory categories, packages, platform outfits, build and skin colour controls for mouse or D-pad, and a full-body avatar render |
 | Media | Bundled 2016 background video, menu music, and UI sounds, with user overrides and a generated fallback scene |
 | Input | Keyboard, mouse, and gamepad support through `gilrs` |
@@ -254,13 +254,17 @@ build.rs             icon and version details of the Windows exe
 |---|---|
 | ![Category browser](screenshots/browse.png?v=1) | ![Loading screen](screenshots/loading.png?v=1) |
 
+| Profile | Communities and experiences |
+|---|---|
+| ![Profile with bio and avatar](screenshots/profile.png?v=1) | ![Communities and experiences on a profile](screenshots/profile-more.png?v=1) |
+
 ## Tests
 
 ```bash
 cargo test
 ```
 
-The unit tests cover launch URI construction, including private server access codes, join marker matching, wrong-place rejection, crash detection, the Continue row parser, play history, the asset overlay backup and restore, Sober config editing, the classic cursor styles, number formatting, browser detection, reading the session cookie, install commands per distribution, the in-memory audio loop, including loop-point detection and loudness on the bundled theme, the hiss filter, gain ramps and effect tail fades, and the scroller used by the Games columns and the category carousel.
+The unit tests cover launch URI construction, including private server access codes, join marker matching, wrong-place rejection, crash detection, the Continue row parser, missing player counts, deleted accounts in friend lists, the way back through profiles, hidden profile sections, play history and its order, join times in the runtime's logs, the asset overlay backup and restore, Sober config editing, the classic cursor styles, number formatting, browser detection, reading the session cookie, install commands per distribution, the in-memory audio loop, including loop-point detection and loudness on the bundled theme, the hiss filter, gain ramps and effect tail fades, and the scroller used by the Games columns and the category carousel.
 
 On Windows they also cover Roblox's log format, following the player process, stored sessions, and closing a browser with everything it started.
 

@@ -96,7 +96,7 @@ enum Outcome {
 }
 
 /// Saved canvas state while a clipped, scrolled region is drawn.
-struct ScrollRegion {
+pub struct ScrollRegion {
     scroll: f32,
     outer_clip: Rect,
     painter: egui::Painter,
@@ -104,7 +104,7 @@ struct ScrollRegion {
     first_item: usize,
 }
 
-fn begin_region(canvas: &mut Canvas, rect: Rect, scroll: f32) -> ScrollRegion {
+pub fn begin_region(canvas: &mut Canvas, rect: Rect, scroll: f32) -> ScrollRegion {
     let screen = canvas.screen_rect(rect);
     let outer_clip = canvas.ui.clip_rect();
     canvas.ui.set_clip_rect(screen.intersect(outer_clip));
@@ -124,7 +124,7 @@ fn begin_region(canvas: &mut Canvas, rect: Rect, scroll: f32) -> ScrollRegion {
 /// Restores the canvas and moves this region's controls to where they
 /// appear on screen. Returns the rectangle of the focused control in the
 /// region, if any, for keyboard follow.
-fn end_region(canvas: &mut Canvas, region: ScrollRegion) -> Option<Rect> {
+pub fn end_region(canvas: &mut Canvas, region: ScrollRegion) -> Option<Rect> {
     for item in &mut canvas.registry[region.first_item..] {
         item.rect = item.rect.translate(Vec2::new(0.0, -region.scroll));
     }
@@ -345,8 +345,9 @@ impl App {
     }
 
     /// Draws the open popup over the page. The page underneath has already
-    /// been drawn with its input switched off.
-    pub fn draw_details_popup(&mut self, canvas: &mut Canvas, bundle: &DetailsBundle) {
+    /// been drawn with its input switched off. `bundle` is the experience,
+    /// which only the community popup can do without: profiles open it too.
+    pub fn draw_details_popup(&mut self, canvas: &mut Canvas, bundle: Option<&DetailsBundle>) {
         let Some(mut popup) = self.details.popup.take() else {
             return;
         };
@@ -406,12 +407,19 @@ impl App {
             popup.scroll -= wheel;
         }
 
-        let drawn = match popup.kind {
-            PopupKind::Servers(_) => self.draw_servers(canvas, &mut popup, panel, bundle),
-            PopupKind::Store { .. } => self.draw_store(canvas, &mut popup, panel, bundle),
-            PopupKind::Maturity => self.draw_maturity(canvas, panel, bundle),
-            PopupKind::Group(_) => self.draw_group(canvas, &mut popup, panel),
-            PopupKind::Social(index) => self.draw_social(canvas, panel, bundle, index),
+        let drawn = match (&popup.kind, bundle) {
+            (PopupKind::Group(_), _) => self.draw_group(canvas, &mut popup, panel),
+            (PopupKind::Servers(_), Some(bundle)) => {
+                self.draw_servers(canvas, &mut popup, panel, bundle)
+            }
+            (PopupKind::Store { .. }, Some(bundle)) => {
+                self.draw_store(canvas, &mut popup, panel, bundle)
+            }
+            (PopupKind::Maturity, Some(bundle)) => self.draw_maturity(canvas, panel, bundle),
+            (PopupKind::Social(index), Some(bundle)) => {
+                self.draw_social(canvas, panel, bundle, *index)
+            }
+            (_, None) => None,
         };
         if outcome.is_none() {
             outcome = drawn;
@@ -433,11 +441,11 @@ impl App {
 
         self.details.popup = Some(popup);
         if let Some(outcome) = outcome {
-            self.apply_popup_outcome(outcome, bundle);
+            self.apply_popup_outcome(outcome, bundle.map(|bundle| bundle.details.id));
         }
     }
 
-    fn apply_popup_outcome(&mut self, outcome: Outcome, bundle: &DetailsBundle) {
+    fn apply_popup_outcome(&mut self, outcome: Outcome, open_universe: Option<u64>) {
         match outcome {
             Outcome::Close => {
                 self.close_details_popup();
@@ -469,25 +477,22 @@ impl App {
             Outcome::LoadMore => self.load_more_servers(),
             Outcome::Profile { id, name } => {
                 self.close_details_popup();
-                self.open_profile(
-                    id,
-                    name.clone(),
-                    name,
-                    None,
-                    String::new(),
-                    0,
-                    Screen::Details,
-                );
+                self.open_profile(id, name.clone(), name, None, String::new(), 0, self.screen);
             }
             Outcome::Details {
                 universe_id,
                 place_id,
             } => {
-                if universe_id == bundle.details.id {
+                if open_universe == Some(universe_id) {
                     self.close_details_popup();
                 } else {
-                    // Keep the original way back instead of stacking pages.
-                    let from = self.details.from;
+                    // Between experiences, keep the original way back
+                    // instead of stacking pages.
+                    let from = if self.screen == Screen::Profile {
+                        Screen::Profile
+                    } else {
+                        self.details.from
+                    };
                     self.open_details(universe_id, place_id, from);
                 }
             }
@@ -1247,7 +1252,7 @@ impl App {
         let group = match &group.load {
             Load::Ready(group) => group.clone(),
             Load::Idle | Load::Loading => {
-                header(canvas, panel, "Developer", "");
+                header(canvas, panel, "Community", "");
                 canvas.text(
                     Pos2::new(left, panel.min.y + 190.0),
                     Align2::LEFT_CENTER,
@@ -1259,7 +1264,7 @@ impl App {
                 return None;
             }
             Load::Failed(error) => {
-                header(canvas, panel, "Developer", "");
+                header(canvas, panel, "Community", "");
                 canvas.text(
                     Pos2::new(left, panel.min.y + 190.0),
                     Align2::LEFT_CENTER,

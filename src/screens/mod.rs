@@ -539,17 +539,7 @@ pub fn game_card_with_detail(
         let name = util::truncate_to_width(&game.name, rect.width() - 42.0, |text| {
             canvas.text_width(text, 28.0, false)
         });
-        let detail = match detail {
-            Some(detail) => detail.to_owned(),
-            None if game.creator_name.is_empty() => {
-                format!("{} playing", util::format_count(game.player_count))
-            }
-            None => format!(
-                "{} playing · by {}",
-                util::format_count(game.player_count),
-                game.creator_name
-            ),
-        };
+        let detail = detail.map_or_else(|| playing_caption(game), str::to_owned);
         let detail = util::truncate_to_width(&detail, rect.width() - 42.0, |text| {
             canvas.text_width(text, 16.0, false)
         });
@@ -597,6 +587,21 @@ pub fn game_card_with_detail(
     }
 
     response.activated
+}
+
+/// "15.0K playing · by Creator". A count or creator that is not known is
+/// left out.
+fn playing_caption(game: &GameSummary) -> String {
+    let playing = game
+        .player_count
+        .map(|count| format!("{} playing", util::format_count(count)));
+    let creator = game.creator_name.trim();
+    match (playing, creator) {
+        (Some(playing), "") => playing,
+        (Some(playing), creator) => format!("{playing} · by {creator}"),
+        (None, "") => String::new(),
+        (None, creator) => format!("By {creator}"),
+    }
 }
 
 pub struct GridCard<'a> {
@@ -1058,4 +1063,30 @@ pub fn drag_horizontal_scrollbar(
         2,
         theme::TEXT_MUTED,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_player_counts_are_left_out_of_the_caption() {
+        let mut game = GameSummary {
+            universe_id: 1,
+            root_place_id: 2,
+            name: "Game".to_owned(),
+            player_count: None,
+            up_votes: 0,
+            down_votes: 0,
+            is_sponsored: false,
+            creator_name: "West Corner".to_owned(),
+            genre_l1: String::new(),
+            content_type: String::new(),
+        };
+        assert_eq!(playing_caption(&game), "By West Corner");
+        game.player_count = Some(15_000);
+        assert_eq!(playing_caption(&game), "15.0K playing · by West Corner");
+        game.creator_name.clear();
+        assert_eq!(playing_caption(&game), "15.0K playing");
+    }
 }

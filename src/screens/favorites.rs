@@ -70,7 +70,7 @@ impl App {
             return;
         }
 
-        let games = match &self.favorites.games {
+        let mut games = match &self.favorites.games {
             Load::Ready(games) => games.clone(),
             Load::Loading | Load::Idle => {
                 draw_skeletons(canvas, "Loading favorites...");
@@ -92,6 +92,7 @@ impl App {
         }
 
         self.ensure_thumbnails_for(&games);
+        self.fill_player_counts(&mut games);
         let cards: Vec<GridCard> = games
             .iter()
             .map(|game| GridCard {
