@@ -17,10 +17,10 @@ use crate::models::{
     InventoryBundle, InventoryItem, InventoryResponse, Load, MediaItem, MediaResponse,
     PlaceUniverseResponse, PlatformOutfit, PlatformOutfitsBundle, PlayerBadge, Presence,
     PresenceResponse, PrivateServersResponse, ProfileBundle, ProfileFriend, ProfilePart,
-    PublicProfile, RawSort, RecentGames, SearchLandingResponse, SearchResponse, ServerJoin,
-    ServerKind, ServerPage, ServerPlayer, ServerRow, ServersResponse, Shared, SocialLink,
-    SocialLinksResponse, SortContentResponse, SortIdsResponse, SortInfo, SortsResponse,
-    UsersResponse, VoiceSettingsResponse, Votes, VotesResponse,
+    PublicProfile, RawSort, RecentGames, Relation, ReportReason, SearchLandingResponse,
+    SearchResponse, ServerJoin, ServerKind, ServerPage, ServerPlayer, ServerRow, ServersResponse,
+    Shared, SocialLink, SocialLinksResponse, SortContentResponse, SortIdsResponse, SortInfo,
+    SortsResponse, UsersResponse, VoiceSettingsResponse, Votes, VotesResponse,
 };
 
 const USER_AGENT: &str = if cfg!(windows) {
@@ -64,6 +64,9 @@ pub struct Api {
     client: Client,
     runtime: Arc<Runtime>,
     session_id: Arc<str>,
+    /// The visitor cookie Roblox gives every browser. Blocking and reporting
+    /// refuse requests without it.
+    visitor: Arc<tokio::sync::OnceCell<String>>,
 }
 
 pub enum ApiEvent {
@@ -132,6 +135,21 @@ pub enum ApiEvent {
         result: Result<AuthenticatedUser, ApiError>,
     },
     FriendRequest {
+        user_id: u64,
+        result: Result<(), ApiError>,
+    },
+    RelationChanged {
+        user_id: u64,
+        name: String,
+        relation: Relation,
+        result: Result<(), ApiError>,
+    },
+    BlockState {
+        user_id: u64,
+        blocked: bool,
+    },
+    ReportReasons(Result<Vec<ReportReason>, ApiError>),
+    ReportSent {
         user_id: u64,
         result: Result<(), ApiError>,
     },
@@ -216,6 +234,7 @@ impl Api {
             client,
             runtime: Arc::new(runtime),
             session_id: Arc::from(uuid::Uuid::new_v4().to_string()),
+            visitor: Arc::new(tokio::sync::OnceCell::new()),
         })
     }
 
@@ -520,6 +539,74 @@ impl Api {
         self.spawn(async move {
             let result = post_friend_request(&client, &token, user_id).await;
             let _ = tx.send(ApiEvent::FriendRequest { user_id, result });
+        });
+    }
+
+    pub fn change_relation(
+        &self,
+        token: String,
+        user_id: u64,
+        name: String,
+        relation: Relation,
+        tx: std::sync::mpsc::Sender<ApiEvent>,
+    ) {
+        let api = self.clone();
+        self.spawn(async move {
+            let result = post_relation(&api, &token, user_id, relation).await;
+            if let Err(error) = &result {
+                log::warn!("{relation:?}: {}", error.detail());
+            }
+            let _ = tx.send(ApiEvent::RelationChanged {
+                user_id,
+                name,
+                relation,
+                result,
+            });
+        });
+    }
+
+    pub fn load_block_state(
+        &self,
+        token: String,
+        user_id: u64,
+        tx: std::sync::mpsc::Sender<ApiEvent>,
+    ) {
+        let api = self.clone();
+        self.spawn(async move {
+            match fetch_blocked(&api, &token, user_id).await {
+                Ok(blocked) => {
+                    let _ = tx.send(ApiEvent::BlockState { user_id, blocked });
+                }
+                Err(error) => log::warn!("block state: {}", error.detail()),
+            }
+        });
+    }
+
+    pub fn load_report_reasons(&self, token: String, tx: std::sync::mpsc::Sender<ApiEvent>) {
+        let client = self.client.clone();
+        self.spawn(async move {
+            let result = fetch_report_reasons(&client, &token).await;
+            let _ = tx.send(ApiEvent::ReportReasons(result));
+        });
+    }
+
+    pub fn send_report(
+        &self,
+        token: String,
+        submitter_id: u64,
+        user_id: u64,
+        category: &'static str,
+        comment: String,
+        tx: std::sync::mpsc::Sender<ApiEvent>,
+    ) {
+        let api = self.clone();
+        self.spawn(async move {
+            let body = report_body(submitter_id, user_id, category, &comment);
+            let result = post_report(&api, &token, user_id, &body).await;
+            if let Err(error) = &result {
+                log::warn!("report: {}", error.detail());
+            }
+            let _ = tx.send(ApiEvent::ReportSent { user_id, result });
         });
     }
 
@@ -2859,6 +2946,194 @@ async fn post_friend_request(client: &Client, token: &str, user_id: u64) -> Resu
     .await
 }
 
+const BLOCKING_URL: &str = "https://apis.roblox.com/user-blocking-api/v1/users";
+
+fn relation_url(user_id: u64, relation: Relation) -> String {
+    match relation {
+        Relation::Unfriend => format!("https://friends.roblox.com/v1/users/{user_id}/unfriend"),
+        Relation::Block => format!("{BLOCKING_URL}/{user_id}/block-user"),
+        Relation::Unblock => format!("{BLOCKING_URL}/{user_id}/unblock-user"),
+    }
+}
+
+async fn post_relation(
+    api: &Api,
+    token: &str,
+    user_id: u64,
+    relation: Relation,
+) -> Result<(), ApiError> {
+    let cookies = session_with_visitor(api, token, user_id).await?;
+    let result = post_empty_cookie_csrf(
+        &api.client,
+        &relation_url(user_id, relation),
+        &cookies,
+        &serde_json::json!({}),
+    )
+    .await;
+    // Roblox refuses to block someone twice, for example after they were
+    // blocked on another device. That is the state that was asked for.
+    if let Err(ApiError::Http { status: 400, .. }) = &result
+        && relation != Relation::Unfriend
+        && fetch_blocked(api, token, user_id).await.ok() == Some(relation == Relation::Block)
+    {
+        return Ok(());
+    }
+    result
+}
+
+async fn fetch_blocked(api: &Api, token: &str, user_id: u64) -> Result<bool, ApiError> {
+    let cookies = session_with_visitor(api, token, user_id).await?;
+    get_json_cookie(
+        &api.client,
+        &format!("{BLOCKING_URL}/{user_id}/is-blocked"),
+        &cookies,
+        &[],
+    )
+    .await
+}
+
+/// The session token followed by the visitor cookie, for the request helpers
+/// that put the token at the end of the Cookie header.
+async fn session_with_visitor(api: &Api, token: &str, user_id: u64) -> Result<String, ApiError> {
+    let visitor = api
+        .visitor
+        .get_or_try_init(|| fetch_visitor_cookie(&api.client, user_id))
+        .await?;
+    Ok(format!("{token}; {visitor}"))
+}
+
+/// Any page of the website sets the cookie, but one of them can be down
+/// while the rest work.
+async fn fetch_visitor_cookie(client: &Client, user_id: u64) -> Result<String, ApiError> {
+    let mut last_error = ApiError::Empty("no visitor cookie".to_owned());
+    for url in [
+        format!("https://www.roblox.com/users/{user_id}/profile"),
+        "https://www.roblox.com/".to_owned(),
+    ] {
+        let response = match client.get(&url).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = ApiError::Network(error.to_string());
+                continue;
+            }
+        };
+        let cookies = response.headers().get_all("set-cookie").iter();
+        if let Some(cookie) = visitor_cookie(cookies.filter_map(|value| value.to_str().ok())) {
+            return Ok(cookie);
+        }
+        if !response.status().is_success() {
+            last_error = ApiError::Http {
+                status: response.status().as_u16(),
+                detail: format!("no visitor cookie from {url}"),
+            };
+        }
+    }
+    Err(last_error)
+}
+
+fn visitor_cookie<'a>(set_cookies: impl Iterator<Item = &'a str>) -> Option<String> {
+    set_cookies
+        .filter_map(|cookie| cookie.split(';').next())
+        .find(|cookie| cookie.starts_with("RBXEventTrackerV2="))
+        .map(str::to_owned)
+}
+
+/// What Roblox's report form sends for each of its numbered reasons.
+const REPORT_CATEGORIES: [(&str, &str); 10] = [
+    ("1", "inappropriate language - profanity & adult content"),
+    ("2", "asking for or giving private information"),
+    ("3", "bullying, harassment, hate speech"),
+    ("4", "dating"),
+    ("5", "exploiting, cheating, scamming"),
+    ("6", "account theft - phishing, hacking, trading"),
+    ("7", "inappropriate content - place, image, model"),
+    ("8", "real life threats & suicide threats"),
+    ("9", "other rule violation"),
+    ("12", "inaccurate age guidelines - blood, violence"),
+];
+
+async fn fetch_report_reasons(client: &Client, token: &str) -> Result<Vec<ReportReason>, ApiError> {
+    let form: serde_json::Value = get_json_cookie(
+        client,
+        "https://apis.roblox.com/abuse-reporting/v1/dynamic-dialog-sequential",
+        token,
+        &[
+            ("surface", "web".to_owned()),
+            ("version", "v1".to_owned()),
+            ("context", "userprofile".to_owned()),
+            ("locale", "en_us".to_owned()),
+        ],
+    )
+    .await?;
+    let reasons = report_reasons(&form);
+    if reasons.is_empty() {
+        return Err(ApiError::Empty("no report reasons".to_owned()));
+    }
+    Ok(reasons)
+}
+
+/// The reasons on the report form. One this shell cannot send is left out.
+fn report_reasons(form: &serde_json::Value) -> Vec<ReportReason> {
+    let list = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    list(form.get("nodes"))
+        .iter()
+        .flat_map(|node| {
+            list(node.pointer("/innerContentConfig/configurableComponentList/components"))
+        })
+        .filter(|part| part["formDataKey"] == "legacy_abuse_category")
+        .flat_map(|part| list(part.pointer("/dropdown/items")))
+        .filter_map(|item| {
+            let value = item["formDataValue"].as_str()?;
+            let (_, category) = REPORT_CATEGORIES.iter().find(|(id, _)| *id == value)?;
+            Some(ReportReason {
+                label: item["label"].as_str()?.trim().to_owned(),
+                category,
+            })
+        })
+        .collect()
+}
+
+/// The report as the form on roblox.com sends it.
+fn report_body(
+    submitter_id: u64,
+    user_id: u64,
+    category: &str,
+    comment: &str,
+) -> serde_json::Value {
+    let tag = |value: &str| serde_json::json!({ "valueList": [{ "data": value }] });
+    serde_json::json!({
+        "tags": {
+            "ENTRY_POINT": tag("website"),
+            "REPORTED_ABUSE_CATEGORY": tag(category),
+            "REPORTED_ABUSE_VECTOR": tag("user_profile"),
+            "REPORTER_COMMENT": tag(comment.trim()),
+            "SUBMITTER_USER_ID": tag(&submitter_id.to_string()),
+            "REPORT_TARGET_USER_ID": tag(&user_id.to_string()),
+        }
+    })
+}
+
+async fn post_report(
+    api: &Api,
+    token: &str,
+    user_id: u64,
+    body: &serde_json::Value,
+) -> Result<(), ApiError> {
+    let cookies = session_with_visitor(api, token, user_id).await?;
+    post_empty_cookie_csrf(
+        &api.client,
+        "https://apis.roblox.com/abuse-reporting/v2/abuse-report",
+        &cookies,
+        body,
+    )
+    .await
+}
+
 async fn csrf_token(client: &Client, token: &str) -> Result<String, ApiError> {
     let response = client
         .post("https://auth.roblox.com/v2/logout")
@@ -3192,6 +3467,53 @@ mod tests {
             .map(|(game, _)| game.name)
             .collect();
         assert_eq!(names, ["Big", "Small"]);
+    }
+
+    #[test]
+    fn the_visitor_cookie_is_found_without_its_attributes() {
+        let headers = [
+            "rbx-ip2=1; domain=roblox.com; path=/",
+            "RBXEventTrackerV2=CreateDate=12/30/2026&rbxuid=&browserid=17; domain=roblox.com",
+        ];
+        assert_eq!(
+            visitor_cookie(headers.into_iter()).as_deref(),
+            Some("RBXEventTrackerV2=CreateDate=12/30/2026&rbxuid=&browserid=17")
+        );
+        assert_eq!(visitor_cookie(headers.into_iter().take(1)), None);
+    }
+
+    #[test]
+    fn report_reasons_come_from_the_form() {
+        let form = serde_json::json!({ "rootStepId": 0, "nodes": [
+            { "stepId": 1, "innerContentConfig": null },
+            { "stepId": 0, "innerContentConfig": { "configurableComponentList": { "components": [
+                { "componentType": "reminder", "formDataKey": "" },
+                { "componentType": "dropdown", "formDataKey": "legacy_abuse_category", "dropdown": {
+                    "items": [
+                        { "label": "Dating", "formDataValue": "4" },
+                        { "label": "Something new", "formDataValue": "99" },
+                        { "label": "Other rule violation", "formDataValue": "9" }
+                    ]
+                } }
+            ] } } }
+        ] });
+        let reasons = report_reasons(&form);
+        let labels: Vec<&str> = reasons.iter().map(|reason| reason.label.as_str()).collect();
+        assert_eq!(labels, ["Dating", "Other rule violation"]);
+        assert_eq!(reasons[0].category, "dating");
+        assert!(report_reasons(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn reports_match_the_website_form() {
+        let body = report_body(42, 156, "dating", " Said a thing \n");
+        let tag = |name: &str| body["tags"][name]["valueList"][0]["data"].clone();
+        assert_eq!(tag("ENTRY_POINT"), "website");
+        assert_eq!(tag("REPORTED_ABUSE_CATEGORY"), "dating");
+        assert_eq!(tag("REPORTED_ABUSE_VECTOR"), "user_profile");
+        assert_eq!(tag("REPORTER_COMMENT"), "Said a thing");
+        assert_eq!(tag("SUBMITTER_USER_ID"), "42");
+        assert_eq!(tag("REPORT_TARGET_USER_ID"), "156");
     }
 
     #[test]

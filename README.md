@@ -40,7 +40,7 @@ This is an unofficial fan project. It is not affiliated with, endorsed by, or su
 | Account | Roblox login page in a temporary window of your installed browser, read-only Sober session import (Linux), storage in the Secret Service or Windows Credential Manager, guest browsing, and sign-out |
 | Launch | `roblox://` handoff to Sober or the Windows Roblox app, including a chosen public or private server, join confirmation from the log Sober or Roblox writes, separate messages for a failed or timed-out join, and a return to the shell when you leave the game |
 | In-game look (Linux) | Classic arrow cursor and the 2016 Source Sans font in Roblox's own menus, chat and leaderboard, through Sober's asset overlay. Optional console menus |
-| Social | Friends and presence (refreshed every minute), profiles (bio, friends, communities, experiences they made, favorites and latest badges), joining a friend's exact server when Roblox shares it, Add Friends, and Roblox platform chat |
+| Social | Friends and presence (refreshed every minute), profiles (bio, friends, communities, experiences they made, favorites and latest badges), joining a friend's exact server when Roblox shares it, Add Friends, unfriending, blocking and reporting people, and Roblox platform chat |
 | Avatar | Scrolling inventory categories, packages, platform outfits, build and skin colour controls for mouse or D-pad, and a full-body avatar render |
 | Media | Bundled 2016 background video, menu music, and UI sounds, with user overrides and a generated fallback scene |
 | Input | Keyboard, mouse, and gamepad support through `gilrs` |
@@ -256,7 +256,11 @@ build.rs             icon and version details of the Windows exe
 
 | Profile | Communities and experiences |
 |---|---|
-| ![Profile with bio and avatar](screenshots/profile.png?v=1) | ![Communities and experiences on a profile](screenshots/profile-more.png?v=1) |
+| ![Profile with bio and avatar](screenshots/profile.png?v=2) | ![Communities and experiences on a profile](screenshots/profile-more.png?v=1) |
+
+| Block | Report |
+|---|---|
+| ![Block confirmation in the side panel](screenshots/block.png?v=1) | ![Report reasons in the side panel](screenshots/report.png?v=1) |
 
 ## Tests
 
@@ -264,7 +268,7 @@ build.rs             icon and version details of the Windows exe
 cargo test
 ```
 
-The unit tests cover launch URI construction, including private server access codes, join marker matching, wrong-place rejection, crash detection, the Continue row parser, missing player counts, deleted accounts in friend lists, the way back through profiles, hidden profile sections, play history and its order, join times in the runtime's logs, the asset overlay backup and restore, Sober config editing, the classic cursor styles, number formatting, browser detection, reading the session cookie, install commands per distribution, the in-memory audio loop, including loop-point detection and loudness on the bundled theme, the hiss filter, gain ramps and effect tail fades, and the scroller used by the Games columns and the category carousel.
+The unit tests cover launch URI construction, including private server access codes, join marker matching, wrong-place rejection, crash detection, the Continue row parser, missing player counts, deleted accounts in friend lists, the way back through profiles, hidden profile sections, the report form, play history and its order, join times in the runtime's logs, the asset overlay backup and restore, Sober config editing, the classic cursor styles, number formatting, browser detection, reading the session cookie, install commands per distribution, the in-memory audio loop, including loop-point detection and loudness on the bundled theme, the hiss filter, gain ramps and effect tail fades, and the scroller used by the Games columns and the category carousel.
 
 On Windows they also cover Roblox's log format, following the player process, stored sessions, and closing a browser with everything it started.
 
@@ -293,6 +297,7 @@ To check controller navigation without a controller, `--demo-keys` replays input
 - In-game, only the cursor, fonts and textures can be restyled, and only on Linux. The leaderboard, player list and Esc menu keep Roblox's current layout.
 - The bundled 2016 video, menu theme, UI sound recordings, game thumbnails, and reference captures are copyrighted. They remain the property of their respective owners and are not covered by the project's source license. The fallback scene is generated, not the original 3D scene.
 - Gamepad support is implemented but has not been tested on physical hardware.
+- Unfriend, Block and Report reach Roblox and get its answer, but they were only tried in ways that change nothing: no friend was removed, no new person was blocked, and no report was filed against anyone.
 - Voice chat, Xbox Live party features, purchases (including game passes and private servers), trades, and the 3D avatar editor are not implemented.
 - The Windows build ran in GitHub's Windows runner, which has no graphics card: the window, live catalog, background video, storing a test value in Credential Manager, and opening the login page in Chrome, Edge and Firefox without signing in. Handing a game to the installed Roblox app was tried there too, but Roblox does not stay open on that machine. Joining and leaving were only tested with a stand-in program that writes the same log lines. A real sign-in, a real join, sound and a controller have not been tested on Windows.
 - On Windows, the join check depends on lines Roblox writes to its log. If Roblox changes them, the shell reports that no join was confirmed even though the game opened.

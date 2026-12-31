@@ -1895,7 +1895,7 @@ impl App {
                         presence: row.presence.clone(),
                         place_id: if row.online { row.place_id } else { 0 },
                     },
-                    true,
+                    false,
                     Screen::Placeholder,
                 );
                 return;

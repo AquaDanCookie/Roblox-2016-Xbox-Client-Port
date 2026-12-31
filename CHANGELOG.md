@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.0] (2026-12-31)
+
+### Added
+
+- Unfriend, Block and Report. Open them with the three dots on someone's
+  profile, or by choosing a person in the Friends tab. Unfriend and Block ask
+  before doing anything.
+- Report lists the reasons from Roblox's own report form and takes an optional
+  comment. If a report cannot be sent, the panel links to the form on
+  roblox.com.
+- A blocked person's profile shows Unblock instead of Chat, Add Friend and Join.
+
 ## [0.5.0] (2026-12-30)
 
 ### Added

@@ -29,7 +29,8 @@ use crate::login_window::{LoginEvent, LoginWindow};
 use crate::models::{
     AuthenticatedUser, AvatarAsset, AvatarAssetType, AvatarBundlesBundle, AvatarScales, BodyColors,
     ChatConversation, ChatMessage, DetailsBundle, EquippedEmote, GameSummary, InventoryItem, Load,
-    PlatformOutfitsBundle, ProfileBundle, ProfilePart, ProfileSections, RecentGames, SortInfo,
+    PlatformOutfitsBundle, ProfileBundle, ProfilePart, ProfileSections, RecentGames, ReportReason,
+    SortInfo,
 };
 use crate::requirements::{self, Missing};
 use crate::screens::{NavTab, Screen, ScrollDrag};
@@ -114,6 +115,7 @@ pub struct App {
     page_stack: Vec<Page>,
     pub add_friend: AddFriendState,
     pub sidebar: Option<crate::screens::sidebar::SideBar>,
+    pub social: SocialState,
     pub chat: ChatState,
     pub avatar_edit: AvatarEditState,
     pub launch: LaunchState,
@@ -627,6 +629,16 @@ pub struct ChatState {
     pub from: Screen,
 }
 
+/// Blocking and reporting, for the signed-in account.
+#[derive(Default)]
+pub struct SocialState {
+    /// Who the account has blocked, as far as it has been looked up.
+    pub blocked: HashMap<u64, bool>,
+    /// People with a change on its way to Roblox.
+    pub pending: HashSet<u64>,
+    pub report_reasons: Load<Vec<ReportReason>>,
+}
+
 pub struct AddFriendState {
     pub username: String,
     pub target: Option<(u64, String)>,
@@ -999,6 +1011,7 @@ impl App {
             },
             profile: ProfileState::new(0, Screen::Home),
             sidebar: None,
+            social: SocialState::default(),
             add_friend: AddFriendState {
                 username: String::new(),
                 target: None,
@@ -1861,6 +1874,7 @@ impl App {
         self.favorite_states.clear();
         self.favorite_status_requested.clear();
         self.favorite_pending.clear();
+        self.social = SocialState::default();
         self.favorites.requested = false;
         self.favorites.games = Load::Idle;
         self.recent.requested = false;
@@ -2590,6 +2604,11 @@ impl App {
             && let Some(session) = &self.session
         {
             self.profile.signed_in_requested = true;
+            self.api.load_block_state(
+                session.token.expose_secret().to_owned(),
+                user_id,
+                self.api_tx.clone(),
+            );
             self.profile.sections.about = Load::Loading;
             self.profile.sections.friends = Load::Loading;
             self.profile.sections.badges = Load::Loading;
@@ -3226,6 +3245,23 @@ impl App {
                         }
                     }
                 }
+                ApiEvent::RelationChanged {
+                    user_id,
+                    name,
+                    relation,
+                    result,
+                } => self.receive_relation(user_id, &name, relation, result),
+                ApiEvent::BlockState { user_id, blocked } => {
+                    // An answer from before a change that is still on its way
+                    // would be out of date.
+                    if self.session.is_some() && !self.social.pending.contains(&user_id) {
+                        self.social.blocked.insert(user_id, blocked);
+                    }
+                }
+                ApiEvent::ReportReasons(result) => {
+                    self.social.report_reasons = crate::api::load_state_from_result(result);
+                }
+                ApiEvent::ReportSent { user_id, result } => self.receive_report(user_id, result),
                 ApiEvent::ChatConversations(result) => match result {
                     Ok(conversations) => {
                         self.chat.conversations = Load::Ready(conversations);
@@ -3757,7 +3793,7 @@ impl App {
                 Action::Navigate(direction) => {
                     self.focus.navigate(direction, &self.registry);
                 }
-                Action::Back => self.close_sidebar(),
+                Action::Back => self.sidebar_back(),
                 _ => {}
             }
             return;

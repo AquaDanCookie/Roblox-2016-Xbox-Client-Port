@@ -6,9 +6,10 @@ use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 
 use crate::app::{App, open_url};
 use crate::canvas::Canvas;
-use crate::models::{AvatarAsset, GameSummary, Load, ProfileBundle, Shared};
+use crate::models::{AvatarAsset, GameSummary, Load, ProfileBundle, Relation, Shared};
 use crate::screens::details_popups::{begin_region, end_region};
 use crate::screens::details_sections::verified_badge;
+use crate::screens::sidebar::Person;
 use crate::screens::{self, ButtonKind, Screen};
 use crate::theme;
 use crate::util;
@@ -43,6 +44,8 @@ enum Action {
     Chat,
     AddFriend,
     Join,
+    Unblock,
+    More,
     Reload,
     OpenInBrowser,
     Toggle(&'static str),
@@ -118,13 +121,15 @@ impl App {
         let dim = screens::adaptive_dim(canvas, 48);
         screens::chrome(canvas, background, dim);
 
-        // While a community popup is open the page is only a backdrop.
+        // Under a community popup or the side panel the page is only a
+        // backdrop.
         let popup_open = self.details.popup.is_some();
+        let covered = popup_open || self.sidebar.is_some();
         let input_was = canvas.input_enabled;
-        if popup_open {
+        if covered {
             canvas.input_enabled = false;
         }
-        self.scroll_profile(canvas, popup_open);
+        self.scroll_profile(canvas, covered);
 
         let viewport = Rect::from_min_max(
             Pos2::new(0.0, PAGE_CLIP_TOP),
@@ -154,7 +159,7 @@ impl App {
         // Keyboard and gamepad focus pulls the page along; mouse hover does
         // not, so pointing at a half-visible tile does not jump.
         if canvas.focus_visible
-            && !popup_open
+            && !covered
             && let Some(rect) = focused
         {
             let rect = rect.translate(Vec2::new(0.0, page_scroll));
@@ -185,13 +190,13 @@ impl App {
             page_height,
             theme::CANVAS_H,
             &mut target,
-            if popup_open {
+            if covered {
                 &mut idle_drag
             } else {
                 &mut self.scroll_drag
             },
         );
-        if target != before && !popup_open {
+        if target != before && !covered {
             self.profile.page_scroll_target = target;
             self.profile.page_scroll = target;
         }
@@ -388,9 +393,9 @@ impl App {
         let user_id = self.profile.user_id;
         let session = self.session.as_ref();
         let own = session.is_some_and(|session| session.user.id == user_id);
-        let friends = session
-            .and_then(|session| session.friends.ready())
-            .is_some_and(|friends| friends.iter().any(|friend| friend.id == user_id));
+        let more = session.is_some() && !own;
+        let friends = self.is_friend(user_id);
+        let blocked = self.is_blocked(user_id);
         let mut x = INFO_X;
         for (id, label, width, kind, shown, wanted) in [
             (
@@ -398,15 +403,23 @@ impl App {
                 "Chat",
                 188.0,
                 ButtonKind::Primary,
-                !own,
+                !own && !blocked,
                 Action::Chat,
+            ),
+            (
+                "profile:unblock",
+                "Unblock",
+                188.0,
+                ButtonKind::Secondary,
+                blocked,
+                Action::Unblock,
             ),
             (
                 "profile:add",
                 "Add Friend",
                 214.0,
                 ButtonKind::Secondary,
-                !own && !friends,
+                !own && !friends && !blocked,
                 Action::AddFriend,
             ),
             (
@@ -414,7 +427,7 @@ impl App {
                 "Join",
                 150.0,
                 ButtonKind::Play,
-                !own && self.profile.place_id > 0,
+                !own && !blocked && self.profile.place_id > 0,
                 Action::Join,
             ),
         ] {
@@ -426,6 +439,16 @@ impl App {
                 *action = Some(wanted);
             }
             x += width + 16.0;
+        }
+        // The menu with Unfriend, Block and Report.
+        if more
+            && screens::ellipsis_button(
+                canvas,
+                "profile:more",
+                Rect::from_min_size(Pos2::new(x, 392.0), Vec2::new(96.0, 56.0)),
+            )
+        {
+            *action = Some(Action::More);
         }
 
         let bottom = match &self.profile.bundle {
@@ -849,6 +872,22 @@ impl App {
             Action::Join => {
                 let target = self.friend_launch_target(user_id, &display, self.profile.place_id);
                 self.open_launch(target, Screen::Profile);
+            }
+            Action::Unblock | Action::More => {
+                let unblock = matches!(action, Action::Unblock);
+                let person = Person {
+                    user_id,
+                    name: display,
+                    username,
+                    headshot_url: self.profile.headshot_url.clone(),
+                    presence: self.profile.presence.clone(),
+                    place_id: self.profile.place_id,
+                };
+                if unblock {
+                    self.confirm_relation(person, Relation::Unblock, Screen::Profile);
+                } else {
+                    self.open_person_sidebar(person, true, Screen::Profile);
+                }
             }
             Action::Reload => self.profile.reload(),
             Action::OpenInBrowser => {

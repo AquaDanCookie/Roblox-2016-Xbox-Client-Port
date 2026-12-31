@@ -833,6 +833,22 @@ pub struct PublicProfile {
     pub verified: bool,
 }
 
+/// A change to how the account and another person are connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relation {
+    Unfriend,
+    Block,
+    Unblock,
+}
+
+/// A reason on Roblox's report form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportReason {
+    pub label: String,
+    /// What the form sends for this reason.
+    pub category: &'static str,
+}
+
 /// The account's recently played games.
 #[derive(Clone, Debug, Default)]
 pub struct RecentGames {
